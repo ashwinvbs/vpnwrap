@@ -531,6 +531,9 @@ the self-service case.
     that shadows the template.
 -   `/run/vpnwrap/provisioners` is created once by tmpfiles (`0755 root:root`);
     a shared `RuntimeDirectory` would change owner as instances start and stop.
+-   `services.vpnwrap.providersDirectory` defaults to the package's own
+    provider directory and can point elsewhere, so a local provider script does
+    not need a rebuild — and so the module's own test can use a stand-in.
 -   A `vpnwrap` group owns the sockets; the operator adds users.
 -   Secrets live in `/etc/vpnwrap/secrets/<provider>`, root-owned, outside
     the Nix store, never in the store or world-readable configuration.
@@ -549,13 +552,25 @@ the self-service case.
 -   **Unit / hermetic**: the provider contract against an in-process HTTP stub
     (token, server list, registration, 401, 429, malformed and refused
     responses); the config renderer; the nft ruleset generator.
--   **VM (`nixosTest`)**: the whole path, unprivileged, inside a NixOS guest —
-    bring up a tunnel against a stand-in WireGuard server, then assert the four
-    invariants from inside: `CapEff` is zero; the interface set is exactly
-    `lo`/`vpnwrap0`/`tap0`; the command's traffic to `tap0` is dropped;
-    the helper's uid differs; the host's interfaces are invisible; the
-    readiness probe passes; killing the stand-in server makes the next
-    invocation fail closed; nothing is left behind.
+-   **VM (`nixosTest`)**: three of them, each a NixOS guest and nothing
+    privileged on the development host.
+    -   `sandbox`: a stand-in WireGuard server, and the four invariants
+        asserted from inside — `CapEff`/`CapBnd` and the other sets are zero,
+        the interface set is exactly `lo`/`tap0`/`vpnwrap0`, the default route
+        is the tunnel, the probe answers through it, the tap and its DNS proxy
+        are unreachable, the stack's uid is 1 inside and the first subordinate
+        id outside, the exit status propagates, nothing is left behind, and
+        killing the stand-in server makes the next invocation fail closed
+        without starting the command.
+    -   `end-to-end`: the CLI with no configuration — three runs fetch an
+        origin through the tunnel with three distinct public keys, a definite
+        failure falls back to the other provider, an unknown outcome is
+        terminal, and the exit status propagates.
+    -   `provisioner`: the module — systemd owns the socket (0660, group
+        `vpnwrap`), the service is inactive until the first connection, a group
+        member gets a configuration, an outsider gets a transport failure, the
+        DynamicUser's token cache is 0600, the credential is a 0400 copy, and
+        neither the secret nor the token reaches the journal.
 -   **`vpn-identity`**: a round-trip test that starts the provisioner against a
     stub provider script and drives it with the client — both ends in one test,
     because the format is private to the crate. It covers each status, the
@@ -607,8 +622,9 @@ Six stages, one patch each, each leaving the tree green.
     underlay capture is clean, and the exit status is propagated.
 5.  **Module and flake.** Commit `nix/module.nix` (template pair plus one
     instantiation per provider), the secrets directory, the group, the host
-    prerequisites and the tool `PATH`; the VM test joins `nix flake check`.
-    Exit: the gate is green and a reference host boots with one provider.
+    prerequisites and the tool `PATH`; `nixosModules.default` and the
+    provisioner VM test join `nix flake check`. Exit: the gate is green and a
+    reference host boots with one provider.
 6.  **Hardening, deferred.** `PDEATHSIG` or a stale process-group reaper for
     the `SIGKILL` orphan gap; the privileged one-shot helper (§8.3); Mullvad as
     the second provider; qemu tap support if it is wanted. Each item lands with
@@ -720,7 +736,8 @@ vpnwrap/
         ├── sandbox.nix  sandbox.py    # the four invariants, fail-closed, no leftovers
         ├── end-to-end.nix  end-to-end.py
         │                              # argv, keypair, discovery, merge, the tunnel
-        └── provisioner.py             # socket activation, the group gate, no secrets
+        └── provisioner.nix  provisioner.py
+                                       # socket activation, the group gate, no secrets
 ```
 
 Three rules that keep the shape honest:

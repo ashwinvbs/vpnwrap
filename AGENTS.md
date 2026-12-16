@@ -38,13 +38,13 @@ record the amendment in `design.md` rather than in a comment.
 | Area | State |
 | --- | --- |
 | `design.md`, `reference/cli-lifecycle.md` | done |
-| `nix/module.nix` | written and evaluates; **uncommitted until stage 5** |
+| `nix/module.nix` | done (stage 5) |
 | `crates/vpn-identity` | done (stage 1) |
 | `libexec/vpnwrap/providers/pia` | done (stage 2) |
 | `libexec/vpnwrap/{common.sh,namespace,sandbox}`, `bin/vpnwrap` (supervisor) | done (stage 3) |
 | `bin/vpnwrap` (identity path) | done (stage 4) |
-| `flake.nix` | done for stages 1-4 (packages, fmt, clippy, shellcheck, both VM tests) |
-| VM tests | `nix/tests/{sandbox,end-to-end}.{nix,py}` done (stages 3-4); provisioner test at stage 5 |
+| `flake.nix` | done for stages 1-5 (packages, module, fmt, clippy, shellcheck, three VM tests) |
+| VM tests | `nix/tests/{sandbox,end-to-end,provisioner}.{nix,py}` done (stages 3-5) |
 
 ## Implementation order
 

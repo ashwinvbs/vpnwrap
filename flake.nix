@@ -182,8 +182,20 @@
             vpnwrap = self.packages.${system}.default;
             testScript = builtins.readFile ./nix/tests/end-to-end.py;
           };
+          provisioner = import ./nix/tests/provisioner.nix {
+            inherit pkgs;
+            vpnwrap = self.packages.${system}.default;
+            testScript = builtins.readFile ./nix/tests/provisioner.py;
+          };
         }
       );
+
+      nixosModules.default =
+        { pkgs, lib, ... }:
+        {
+          imports = [ ./nix/module.nix ];
+          services.vpnwrap.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+        };
 
       devShells = forAllSystems (
         system:
