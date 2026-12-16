@@ -17,9 +17,9 @@ sandbox's own user namespace.
 - `reference/cli-lifecycle.md` --- the CLI sequence, the failure paths and the
   nft ruleset. A companion to `design.md`, not a per-component split; there are
   no `crates/*/design.md` documents in this project.
-- `nix/module.nix` --- the NixOS module. **Uncommitted on purpose until stage 4**
-  (see `design.md` §11); it is the reference for the unit shape, not a finished
-  deliverable.
+- `nix/module.nix` --- the NixOS module: the template socket/service pair, one
+  instance per provider, the group and the credentials. `nix/tests/` holds the
+  three VM tests that assert it and the sandbox.
 
 When the design and the code disagree, the design wins until it is amended;
 record the amendment in `design.md` rather than in a comment.
@@ -28,7 +28,9 @@ record the amendment in `design.md` rather than in a comment.
 
 `design.md` §14 has the tree. The short version:
 
-- `bin/vpnwrap`, `libexec/vpnwrap/{sandbox,common.sh,providers/*}` --- shell.
+- `bin/vpnwrap`, `libexec/vpnwrap/{common.sh,namespace,sandbox,providers/*}` ---
+  shell. `namespace` is the user-namespace holder, `sandbox` the child, and
+  `common.sh` what they share.
 - `crates/vpn-identity/` --- the only compiled component: `vpn-identity-provisioner`,
   `vpn-identity-client`, and the `wire` module that owns the framing.
 - `nix/` --- module and VM tests.
@@ -43,7 +45,7 @@ record the amendment in `design.md` rather than in a comment.
 | `libexec/vpnwrap/providers/pia` | done (stage 2) |
 | `libexec/vpnwrap/{common.sh,namespace,sandbox}`, `bin/vpnwrap` (supervisor) | done (stage 3) |
 | `bin/vpnwrap` (identity path) | done (stage 4) |
-| `flake.nix` | done for stages 1-5 (packages, module, fmt, clippy, shellcheck, three VM tests) |
+| `flake.nix` | done for stages 1-6 (packages, module, fmt, clippy, shellcheck, three VM tests) |
 | VM tests | `nix/tests/{sandbox,end-to-end,provisioner}.{nix,py}` done (stages 3-6) |
 
 ## Implementation order
@@ -63,17 +65,20 @@ Follow `design.md` §11, one patch per stage:
 6. Hardening: `PDEATHSIG` and the stale-directory sweep (done); still deferred
    are the privileged helper, a second provider and qemu tap support.
 
-Stage 2 is the one that cannot be faked. Do not defer it, and do not replace
-its VM test with a fake.
+Stages 2 and 3 are the ones that cannot be faked: the provider script is the
+only thing that turns a public key into an identity, and the sandbox is the
+product. Do not defer them, and do not replace their tests with fakes.
 
 ## Rules
 
 - **Fail closed.** Every step before the command either succeeds or tears the
   namespace down. The command never starts on a partially configured sandbox.
 - **The four invariants** (`design.md` §6.2) are the product: no capabilities in
-  the payload, the tap denied to the payload by uid, the userspace stack at a
-  different uid, verification before `exec`. Keep them explicit in the code and
-  assert them in the VM test.
+  the payload, the tap admitting only the tunnel's marked packets, the userspace
+  stack at a different uid, verification before `exec`. Keep them explicit in
+  the code and assert them in the VM test. The tap rule is a socket mark and
+  cannot be a uid: the kernel creates the WireGuard socket with the configuring
+  process's uid.
 - **Never put secrets, tokens or private keys** in the Nix store, argv, the
   environment, logs or error text. The provisioner holds one flat secret per
   provider; the caller holds one key.
@@ -92,18 +97,21 @@ its VM test with a fake.
 
 Everything goes through Nix.
 
-- `nix develop` --- cargo, rustc, clippy, rustfmt, shellcheck, nixfmt,
+- `nix develop` --- cargo, rustc, clippy, rustfmt, shellcheck, nixfmt, curl, jq,
   `iproute2`, `wireguard-tools`, `nftables`, `slirp4netns`/`passt`.
 - `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace`.
-- `shellcheck bin/* libexec/vpnwrap/* libexec/vpnwrap/providers/*`.
-- `nixfmt --check nix/*.nix`.
-- `nix flake check` --- the full gate: identity tests, `shellcheck`, the VM
-  tests, formatting, module evaluation.
+  `cargo test --workspace` (the crate's tests drive the provider script, so
+  `curl` and `jq` must be on `PATH`).
+- `shellcheck -x -P libexec/vpnwrap <files>` --- `-x` follows the sourced
+  `common.sh`, `-P` finds it. The flake runs it over `bin/` and `libexec/`,
+  skipping the CA bundle.
+- `nixfmt --check flake.nix nix/*.nix nix/tests/*.nix`.
+- `nix flake check` --- the full gate: the identity and provider tests,
+  `shellcheck`, `nixfmt`, and the three VM tests (sandbox, end-to-end,
+  provisioner).
 
 ## Git
 
-- One patch per stage, and each patch leaves the tree green.
-- Do not commit `nix/module.nix` before stage 4, and do not commit a VM test
-  that is red.
+- One patch per stage, and each patch leaves the tree green. Never commit a VM
+  test that is red.
 - Keep the status table above in step with what exists.
