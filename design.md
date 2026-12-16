@@ -387,10 +387,15 @@ single-process design, where the process that built the namespace also held the
 capabilities.
 
 None of this needs a compiled launcher: `setpriv` makes invariants 1 and 3 hold
-and `nft` makes invariant 2 hold, all off-the-shelf tools. The only piece a
-shell cannot do is `PR_SET_PDEATHSIG` (so that the sandbox dies with a
-`SIGKILL`ed supervisor), and that is an accepted gap in v1 — see
-[`cli-lifecycle.md`](./reference/cli-lifecycle.md) §7.
+and `nft` makes invariant 2 hold, all off-the-shelf tools. The one piece a
+shell cannot do for itself is `PR_SET_PDEATHSIG`, and `setpriv
+--pdeathsig=KILL` supplies it: the holder, the child and the stack each carry a
+parent-death signal, so a `SIGKILL`ed supervisor takes the whole tree with it
+instead of leaving a payload running inside a tunnel nobody is watching. What
+it cannot do is remove the runtime directory it never got to clean, so the
+runtime directory is named after the supervisor's pid and the next invocation
+sweeps the ones whose pid is gone — the directory holds a `0600` file with the
+private key, and leaving that behind is not acceptable hygiene.
 
 ### 6.3 Fail-closed verification
 
@@ -625,10 +630,13 @@ Six stages, one patch each, each leaving the tree green.
     prerequisites and the tool `PATH`; `nixosModules.default` and the
     provisioner VM test join `nix flake check`. Exit: the gate is green and a
     reference host boots with one provider.
-6.  **Hardening, deferred.** `PDEATHSIG` or a stale process-group reaper for
-    the `SIGKILL` orphan gap; the privileged one-shot helper (§8.3); Mullvad as
-    the second provider; qemu tap support if it is wanted. Each item lands with
-    its own test.
+6.  **Hardening.** `setpriv --pdeathsig=KILL` on the holder, the child and the
+    stack, and a sweep of the runtime directories a `SIGKILL`ed supervisor left
+    behind (the test kills a supervisor and asserts that nothing survives and
+    that the next run removes the directory). Still deferred, each with its own
+    test when it is wanted: the privileged one-shot helper (§8.3), Mullvad as a
+    second provider (it can only be added when it can be tested against the
+    provider), qemu tap support.
 
 The order matters: the provider script is testable without a namespace, so
 stages 1–2 give a working identity path before any networking is involved, and
@@ -678,8 +686,6 @@ Open:
     closed.
 -   Per-provider connection limits (Mullvad's device limit, IVPN's per-key
     sessions) and how a failure to obtain an identity is surfaced.
--   `PR_SET_PDEATHSIG` for the orphan-on-`SIGKILL` gap; `setpriv --pdeathsig`
-    makes it reachable without a compiled shim.
 
 ## 13. Instructions to the implementation agent
 

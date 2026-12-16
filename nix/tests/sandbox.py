@@ -142,7 +142,7 @@ client.wait_until_succeeds("! pgrep -x slirp4netns", timeout=60)
 
 client.fail("pgrep -x slirp4netns")
 client.fail("ls -d /tmp/vpnwrap.*")
-client.fail("pgrep -f 'vpnwrap --config'")
+client.fail("pgrep -f '[l]ibexec/vpnwrap/vpnwrap'")
 
 # The command's exit status is the CLI's.
 code = client.succeed(
@@ -150,6 +150,39 @@ code = client.succeed(
     ">/dev/null 2>&1; echo $?"
 )
 assert code.strip() == "7", "the exit status was %r" % code
+
+# --- a SIGKILLed supervisor leaves nothing running ----------------------------
+
+# The one gap a shell cannot close for itself is a supervisor that dies without
+# running its trap. PDEATHSIG carries the kill down the tree; the runtime
+# directory is swept by the next invocation.
+# setpriv execs rather than forks, so the pid the shell records is the
+# supervisor's own.
+client.succeed(
+    "(setpriv --reuid=1000 --regid=100 --init-groups -- "
+    "vpnwrap --config /home/tester/tunnel.conf -- sleep 60 >/dev/null 2>&1 & "
+    "echo $! > /tmp/supervisor.pid)"
+)
+client.wait_until_succeeds("pgrep -x slirp4netns", timeout=60)
+supervisor = client.succeed("cat /tmp/supervisor.pid").strip()
+assert supervisor, "no supervisor to kill"
+# The supervisor is `bash <script>`: its comm is bash, and its command line is
+# the script.
+assert client.succeed("ps -o comm= -p %s" % supervisor).strip() == "bash", supervisor
+client.succeed("kill -9 %s" % supervisor)
+# The bracket keeps the check from matching its own command line.
+client.wait_until_succeeds("! pgrep -x slirp4netns", timeout=60)
+client.wait_until_succeeds("! pgrep -f '[l]ibexec/vpnwrap/vpnwrap'", timeout=60)
+client.wait_until_succeeds("! pgrep -f '[v]pnwrap/sandbox'", timeout=60)
+client.wait_until_succeeds("! pgrep -f '[v]pnwrap/namespace'", timeout=60)
+
+# The stale directory is still there (nothing could remove it), and the next
+# invocation sweeps it.
+stale = client.succeed("ls -d /tmp/vpnwrap.*").strip()
+assert stale, "the killed supervisor left no runtime directory to sweep"
+client.succeed("runuser -u tester -- vpnwrap --config /home/tester/tunnel.conf -- true")
+client.fail("test -e %s" % stale)
+client.fail("ls -d /tmp/vpnwrap.*")
 
 # --- fail closed -------------------------------------------------------------
 

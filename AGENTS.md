@@ -44,7 +44,7 @@ record the amendment in `design.md` rather than in a comment.
 | `libexec/vpnwrap/{common.sh,namespace,sandbox}`, `bin/vpnwrap` (supervisor) | done (stage 3) |
 | `bin/vpnwrap` (identity path) | done (stage 4) |
 | `flake.nix` | done for stages 1-5 (packages, module, fmt, clippy, shellcheck, three VM tests) |
-| VM tests | `nix/tests/{sandbox,end-to-end,provisioner}.{nix,py}` done (stages 3-5) |
+| VM tests | `nix/tests/{sandbox,end-to-end,provisioner}.{nix,py}` done (stages 3-6) |
 
 ## Implementation order
 
@@ -60,8 +60,8 @@ Follow `design.md` §11, one patch per stage:
    sandbox invocation; end to end in the VM.
 5. NixOS module and flake: template socket + service, per-provider
    instantiations, credentials, the VM test in `nix flake check`.
-6. Hardening, deferred: `PDEATHSIG`/orphan reaper, the privileged helper, a
-   second provider, qemu tap support.
+6. Hardening: `PDEATHSIG` and the stale-directory sweep (done); still deferred
+   are the privileged helper, a second provider and qemu tap support.
 
 Stage 2 is the one that cannot be faked. Do not defer it, and do not replace
 its VM test with a fake.

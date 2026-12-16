@@ -109,7 +109,7 @@ directly and is not namespace-aware.
 | B2 | `unshare --net --mount` (child) | a network namespace owned by the user namespace, and a mount namespace to bind into |
 | B3 | `ip link set lo up`; `sysctl net.ipv6.conf.all.disable_ipv6=1` | the namespace is usable, and stays IPv4 |
 | B4 | report `ready`, wait for `go` | the child does not configure a tunnel before the tap exists |
-| B5 | *(deferred)* `PR_SET_PDEATHSIG` | the sandbox dies if the supervisor is `SIGKILL`ed; `setpriv --pdeathsig` makes this reachable without a compiled shim — see §7 |
+| B5 | `setpriv --pdeathsig=KILL` around the child | the sandbox dies if the supervisor is `SIGKILL`ed, which a shell cannot arrange for itself |
 
 ### C. Transport (holder starts, child waits)
 
@@ -311,11 +311,11 @@ provisioner and its client — which is not involved in the sandbox at all.
     skipping the probe.
 -   **Stack supervision**: the holder stops the command if the stack dies,
     which is the fail-closed direction. It does not restart it.
--   **Orphans on `SIGKILL`**: without `PR_SET_PDEATHSIG` a `SIGKILL`ed
-    supervisor leaves the holder, the payload and the stack running *inside*
-    the tunnel — a resource leak, not a traffic leak. `setpriv --pdeathsig`
-    is available and makes a compiled shim unnecessary; it is deferred to the
-    hardening stage.
+-   **Orphans on `SIGKILL`**: closed by `setpriv --pdeathsig=KILL` on the
+    holder, the child and the stack. The residue is the runtime directory,
+    which a killed supervisor cannot remove; it is named after the supervisor's
+    pid and swept by the next invocation, unless that pid has been reused
+    first, in which case it waits for the run after that.
 -   **`pasta`** as an alternative stack: it is a different way to satisfy the
     same split, and nothing in the design depends on `slirp4netns` beyond the
     netns-descriptor handoff.

@@ -48,7 +48,10 @@ trap cleanup EXIT
 
 # --- the child: its own network and mount namespaces ------------------------
 
-unshare --net --mount -- "$VPNWRAP_LIBEXEC/sandbox" "$run" "$@" \
+# The child carries the same parent-death signal, so the payload dies with the
+# supervisor even when the supervisor had no chance to run its trap.
+setpriv --pdeathsig=KILL -- \
+	unshare --net --mount -- "$VPNWRAP_LIBEXEC/sandbox" "$run" "$@" \
 	5>&5 6<&6 7<&- &
 child=$!
 
@@ -66,7 +69,8 @@ exec 9<"/proc/$child/ns/net" || die "cannot open the child's network namespace"
 # it does not, so they go to the runtime directory and are quoted on failure.
 exec 8>>"$run/stack.log" || die "cannot open $run/stack.log"
 
-setpriv --reuid="$VPNWRAP_STACK_UID" --regid="$VPNWRAP_STACK_UID" --clear-groups \
+setpriv --pdeathsig=KILL \
+	--reuid="$VPNWRAP_STACK_UID" --regid="$VPNWRAP_STACK_UID" --clear-groups \
 	--inh-caps=+net_admin,+sys_admin --ambient-caps=+net_admin,+sys_admin -- \
 	slirp4netns --netns-type=path --configure \
 	--mtu=1500 --ready-fd=7 --disable-host-loopback --disable-dns \

@@ -209,6 +209,24 @@ fetch_configuration() {
 
 # --- prepare (A) -------------------------------------------------------------
 
+# A SIGKILLed supervisor cannot clean up after itself: PDEATHSIG takes the
+# holder, the child and the stack with it, but the runtime directory — which
+# holds a 0600 file with the private key — stays until something removes it.
+# The directory is named after the supervisor's pid, so the next invocation can
+# tell a stale one from a live one without any state of its own.
+sweep_stale_directories() {
+	local dir pid
+	for dir in "${TMPDIR:-/tmp}"/vpnwrap.*; do
+		[[ -d $dir && -O $dir ]] || continue
+		pid=${dir##*/vpnwrap.}
+		pid=${pid%%.*}
+		[[ $pid =~ ^[0-9]+$ ]] || continue
+		[[ $pid == "$$" ]] && continue
+		kill -0 "$pid" 2>/dev/null && continue
+		rm -rf -- "$dir"
+	done
+}
+
 run=
 holder=
 
@@ -225,7 +243,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'kill -TERM "$holder" 2>/dev/null' INT TERM HUP
 
-run=$(mktemp -d "${TMPDIR:-/tmp}/vpnwrap.XXXXXXXX") || die "cannot create a runtime directory"
+sweep_stale_directories
+run=$(mktemp -d "${TMPDIR:-/tmp}/vpnwrap.$$.XXXXXXXX") || die "cannot create a runtime directory"
 
 if [[ -n $config ]]; then
 	[[ -r $config ]] || die "cannot read $config"
@@ -252,8 +271,11 @@ render_nsswitch "$run/nsswitch.conf"
 mkfifo "$run/ready" "$run/go" "$run/stack" || die "cannot create the handshake channels"
 exec 5<>"$run/ready" 6<>"$run/go" 7<>"$run/stack"
 
+# --pdeathsig is the one thing a shell cannot do for itself: if the supervisor
+# is SIGKILLed, the holder is killed with it, and its own children carry their
+# own parent-death signals (reference/cli-lifecycle.md §7).
 unshare --user --map-auto --map-root-user -- \
-	"$libexec/namespace" "$run" "$@" 5>&5 6>&6 7>&7 &
+	setpriv --pdeathsig=KILL -- "$libexec/namespace" "$run" "$@" 5>&5 6>&6 7>&7 &
 holder=$!
 
 # Our copies are what would keep the channels open after the holder dies.
