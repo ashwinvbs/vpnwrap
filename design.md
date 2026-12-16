@@ -195,7 +195,8 @@ vpn-identity-provisioner
   ├─ accept; log the peer uid/gid
   ├─ read the public key
   ├─ exec <providers-dir>/pia            # public key on stdin
-  │    env: TB_STATE_DIR, TB_SECRET_FILE, TB_CA_FILE, TB_ENDPOINT_*
+  │    env: CREDENTIALS_DIRECTORY, STATE_DIRECTORY (from systemd; TB_*
+  │         overrides exist for tests, not as an interface)
   ├─ stdout -> configuration body
   ├─ exit 0/10/11 -> status; stderr -> journal only
   └─ deadline -> unknown
@@ -218,11 +219,17 @@ PublicKey = <provider peer key>
 Endpoint = <ip>:<port>
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
+
+# vpnwrap: dns = 10.0.0.243,10.0.0.242
+# vpnwrap: probe = <name the provider's resolver answers>
 ```
 
 No `PrivateKey` (the caller adds it), no `DNS` (the caller binds its own
 `resolv.conf`; `wg-quick`'s `DNS=` writes the host's resolver and is not
-namespace-aware).
+namespace-aware). The two comment directives are how provider knowledge
+reaches the caller without leaving the provider script: `wg-quick` ignores
+comments, and the CLI reads them to write `resolv.conf` and to run the
+readiness probe. A provider that cannot name a probe target fails closed.
 
 ### 5.3 Token handling
 
@@ -482,6 +489,10 @@ the self-service case.
 -   **Provider scripts**: against a stub provider API (a local HTTP server):
     token reuse and refresh, 401 → clear and re-authenticate, 429 → cooldown,
     definite versus unknown, and that no token or `addKey` URL reaches stderr.
+    The cases live in the crate's test suite, because the script is the other
+    side of the same contract. They speak plain HTTP to the stub, so the TLS
+    path — `--cacert` and the `cn` → IP `--resolve` pin — is exercised only by
+    the opt-in live check.
 -   **Integration**: everything else — the CLI, the VM suite — uses
     `vpn-identity-client` only. Nothing outside the crate speaks the socket.
 -   **Live provider check**: opt-in, bounded, one mint and one registration,
@@ -598,8 +609,11 @@ vpnwrap/
 ├── bin/
 │   └── vpnwrap                        # shell: argv, provider choice, supervisor, teardown
 ├── libexec/vpnwrap/
-│   ├── sandbox                        # shell: unshare side; configure, verify, setpriv, exec
-│   ├── common.sh                      # shared shell: config merge, nft ruleset, logging
+│   ├── common.sh                      # shell: config merge, resolv.conf, nsswitch, ruleset, logging
+│   ├── namespace                      # shell: userns holder; forks the child and the uid-1 stack
+│   ├── sandbox                        # shell: child; configure, verify, setpriv, exec
+│   ├── certs/
+│   │   └── ca.rsa.4096.crt            # the provider's CA, vendored (not a secret)
 │   └── providers/
 │       └── pia                        # shell: secret, token, server list, addKey, fragment
 ├── crates/
@@ -609,6 +623,9 @@ vpnwrap/
 │           ├── wire.rs                # framing, statuses, exit codes (the only copy)
 │           ├── bin/provisioner.rs     # `vpn-identity-provisioner`
 │           └── bin/client.rs          # `vpn-identity-client`
+│       └── tests/
+│           ├── roundtrip.rs           # provisioner + client against a stub script
+│           └── provider_pia.rs        # the provider script against a stub provider API
 ├── reference/
 │   ├── cli-lifecycle.md               # the CLI sequence, failure paths, ruleset
 │   └── providers.md                   # (planned) provider API notes
