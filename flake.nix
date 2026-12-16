@@ -133,6 +133,7 @@
             mkdir -p $out/bin
             makeWrapper ${pkgs.bash}/bin/bash $out/bin/vpnwrap \
               --add-flags ${shell}/libexec/vpnwrap/vpnwrap \
+              --prefix PATH : $out/bin \
               --prefix PATH : ${pkgs.lib.makeBinPath (runtimeInputs pkgs)}
             ln -s ${identity}/bin/vpn-identity-provisioner $out/bin/vpn-identity-provisioner
             ln -s ${identity}/bin/vpn-identity-client $out/bin/vpn-identity-client
@@ -175,6 +176,11 @@
             inherit pkgs;
             vpnwrap = self.packages.${system}.default;
             testScript = builtins.readFile ./nix/tests/sandbox.py;
+          };
+          end-to-end = import ./nix/tests/end-to-end.nix {
+            inherit pkgs;
+            vpnwrap = self.packages.${system}.default;
+            testScript = builtins.readFile ./nix/tests/end-to-end.py;
           };
         }
       );

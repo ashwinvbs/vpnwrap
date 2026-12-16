@@ -109,22 +109,34 @@ throttled provider returns a definite error and the CLI tries the next socket.
 
 ## 4. Request flow
 
-1.  The CLI parses `vpnwrap [--] <command> [args...]` and generates a
-    WireGuard keypair in its own runtime directory (`0600`).
-2.  It picks a provider socket from `/run/vpnwrap/provisioners/` at
-    random and sends its public key with `vpn-identity-client`.
+1.  The CLI parses `vpnwrap [--provider <name>] [--] <command> [args...]` and
+    generates a WireGuard keypair. The private half never leaves the process:
+    `wg genkey` prints it into a shell variable, the merge writes it into the
+    staged configuration (`0600`), and the variable is dropped. It is never in
+    argv, the environment, a log line or an error message.
+2.  It lists `/run/vpnwrap/provisioners/*.sock`, shuffles them, and sends its
+    public key to each in turn with `vpn-identity-client`. A definite failure
+    (10) or a transport failure (13) moves on to the next provider; an unknown
+    outcome (11) stops, because the key may already be registered and another
+    attempt would spend another identity.
 3.  The provisioner authenticates the caller from `SO_PEERCRED` (root, or a
     member of the `vpnwrap` group), reads its secret, obtains a token
     (cached in its state directory), fetches the provider's server list,
     picks a server, registers the public key, and returns a peer
     configuration.
-4.  The CLI unshares a user namespace and a network namespace, mapping the
-    caller's uid to root inside and the subuid range for the helper.
-5.  It brings up the tunnel inside the namespace, starts the userspace stack
-    for egress, writes `resolv.conf`, installs the nft ruleset, and verifies.
-6.  It starts the command as the caller's uid with no capabilities.
-7.  On exit, everything is torn down: the namespace dies with its last process,
+4.  The CLI merges `PrivateKey` into the fragment — and only that; the routing
+    directives are the sandbox's business — and hands the result to the holder.
+5.  The holder unshares the user namespace, forks the child into its own
+    network and mount namespaces, and starts the userspace stack at uid 1.
+6.  The child brings up the tunnel, the resolver, the nsswitch file and the
+    firewall, and verifies them.
+7.  It starts the command as the caller's uid with no capabilities.
+8.  On exit, everything is torn down: the namespace dies with its last process,
     the device with the namespace, and the keypair with the CLI.
+
+`--config <file>` is the escape hatch: it skips steps 1–4 and runs a
+configuration the caller already has. It is what the sandbox test uses, and it
+is honest — the caller owns the sandbox either way.
 
 ## 5. The provisioner
 
@@ -706,6 +718,8 @@ vpnwrap/
     ├── module.nix                     # template socket + service, one instance per provider
     └── tests/
         ├── sandbox.nix  sandbox.py    # the four invariants, fail-closed, no leftovers
+        ├── end-to-end.nix  end-to-end.py
+        │                              # argv, keypair, discovery, merge, the tunnel
         └── provisioner.py             # socket activation, the group gate, no secrets
 ```
 

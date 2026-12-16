@@ -77,6 +77,15 @@ Two steps in that diagram are load-bearing and easy to get wrong:
 
 ## 3. Phases
 
+### 0. Identity (supervisor, before any namespace)
+
+| Step | Operation | Enforces |
+| --- | --- | --- |
+| 0.1 | `wg genkey` into a shell variable, `wg pubkey` from it | the private key is never in argv, the environment, a log line or an error |
+| 0.2 | list `<socket dir>/*.sock`, shuffle, try each with `vpn-identity-client` | the caller picks the provider, at random, with no weights |
+| 0.3 | 10 or 13 → next provider; 11 → stop; 12 or anything else → stop | an unknown outcome is terminal: the key may already be registered |
+| 0.4 | merge `PrivateKey` into the fragment | the only thing the caller adds is its key; routing is the sandbox's |
+
 ### A. Prepare (supervisor, host namespace)
 
 | Step | Operation | Enforces |
