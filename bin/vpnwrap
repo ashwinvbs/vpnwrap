@@ -99,6 +99,10 @@ done
 	exit 1
 }
 
+if [[ -n $config && -n $provider ]]; then
+	die "--config and --provider answer the same question: pass one"
+fi
+
 # --- host prerequisites ------------------------------------------------------
 
 # The holder maps the caller's uid to 0 and needs a subordinate range for the
@@ -243,6 +247,8 @@ cleanup() {
 trap cleanup EXIT
 trap 'kill -TERM "$holder" 2>/dev/null' INT TERM HUP
 
+require_subordinate_ids
+
 sweep_stale_directories
 run=$(mktemp -d "${TMPDIR:-/tmp}/vpnwrap.$$.XXXXXXXX") || die "cannot create a runtime directory"
 
@@ -252,7 +258,6 @@ if [[ -n $config ]]; then
 	install -m 600 -- "$config" "$run/$VPNWRAP_INTERFACE.conf" ||
 		die "cannot stage the configuration"
 else
-	require_subordinate_ids
 	generate_keypair
 	fetch_configuration "$run/fragment"
 	merge_private_key "$run/fragment" "$run/$VPNWRAP_INTERFACE.conf"
