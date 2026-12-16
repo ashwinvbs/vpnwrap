@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# bin/vpnwrap: the supervisor.
+#
+# It owns everything that lives outside the sandbox: the runtime directory, the
+# files the child binds, the holder's lifetime, signal forwarding, and the exit
+# status. It holds no capability and never enters the namespaces it starts
+# (design.md §3, reference/cli-lifecycle.md §1).
+#
+# This stage takes a complete wg-quick configuration on the command line:
+#
+#   vpnwrap --config <file> [--] <command> [args...]
+#
+# The identity path (a provisioner, a keypair and a merge) arrives with stage 4
+# and becomes the default; `--config` stays as the way to run a configuration
+# the caller already has.
+
+set -uo pipefail
+
+here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+if [[ -r $here/common.sh ]]; then
+	libexec=$here
+else
+	libexec=$here/../libexec/vpnwrap
+fi
+# shellcheck source=common.sh
+. "$libexec/common.sh"
+
+usage() {
+	cat <<'EOF'
+usage: vpnwrap --config <file> [--] <command> [args...]
+
+Runs <command> in a network namespace whose only external path is the
+WireGuard tunnel described by <file> (a wg-quick configuration, PrivateKey
+included). The command runs as you, with no capabilities; everything it sends
+leaves through the tunnel or not at all.
+
+  --config <file>   use this configuration instead of asking a provisioner
+  --                end of options; the command follows
+
+Exit status is the command's own (128 + signal if it was killed), or 1 if the
+sandbox could not be built: the command never starts on a half-configured
+namespace.
+EOF
+}
+
+config=
+
+while (($#)); do
+	case $1 in
+	--config)
+		[[ $# -ge 2 ]] || die "--config needs a file"
+		config=$2
+		shift 2
+		;;
+	--config=*)
+		config=${1#*=}
+		shift
+		;;
+	--)
+		shift
+		break
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	-*)
+		die "unknown option $1"
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+(($#)) || {
+	usage >&2
+	exit 1
+}
+
+[[ -n $config ]] || die "no configuration: pass --config <file> (the identity path arrives in stage 4)"
+[[ -r $config ]] || die "cannot read $config"
+
+# --- host prerequisites ------------------------------------------------------
+
+# The holder maps the caller's uid to 0 and needs a subordinate range for the
+# stack's uid; without one there is no uid to run the stack at, and the
+# namespace would have no way out.
+require_subordinate_ids() {
+	local name uid file tool
+	name=$(id -un) || die "cannot determine your user name"
+	uid=$(id -u)
+
+	# newuidmap and newgidmap come from shadow, which NixOS installs as
+	# wrappers in /run/wrappers/bin; unshare --map-auto needs them on PATH.
+	for tool in newuidmap newgidmap unshare setpriv slirp4netns wg-quick nft ip; do
+		command -v "$tool" >/dev/null ||
+			die "$tool is not on PATH (NixOS puts newuidmap in /run/wrappers/bin)"
+	done
+	for file in /etc/subuid /etc/subgid; do
+		[[ -r $file ]] || continue
+		awk -F: -v name="$name" -v uid="$uid" '
+			$1 == name || $1 == uid { found = 1 }
+			END { exit !found }
+		' "$file" ||
+			die "no subordinate id range for $name in $file: add '$name:100000:65536' to /etc/subuid and /etc/subgid"
+	done
+}
+
+require_subordinate_ids
+
+# --- prepare (A) -------------------------------------------------------------
+
+run=
+holder=
+
+# shellcheck disable=SC2329 # invoked by the EXIT trap
+cleanup() {
+	local status=$?
+	if [[ -n $holder ]] && kill -0 "$holder" 2>/dev/null; then
+		kill -TERM "$holder" 2>/dev/null
+		wait "$holder" 2>/dev/null
+	fi
+	[[ -n $run ]] && rm -rf -- "$run"
+	return "$status"
+}
+trap cleanup EXIT
+trap 'kill -TERM "$holder" 2>/dev/null' INT TERM HUP
+
+run=$(mktemp -d "${TMPDIR:-/tmp}/vpnwrap.XXXXXXXX") || die "cannot create a runtime directory"
+
+# The handshake channels: 5 is the child's readiness, 6 its go signal, 7 the
+# stack's readiness. They are opened read-write so that neither end blocks on
+# open, and inherited by the holder.
+mkfifo "$run/ready" "$run/go" "$run/stack" || die "cannot create the handshake channels"
+exec 5<>"$run/ready" 6<>"$run/go" 7<>"$run/stack"
+
+# The key is never in argv or the environment: it travels in this file, which
+# only the caller and the sandbox's uid 0 can read.
+install -m 600 -- "$config" "$run/$VPNWRAP_INTERFACE.conf" ||
+	die "cannot stage the configuration"
+
+render_resolv_conf "$run/$VPNWRAP_INTERFACE.conf" "$run/resolv.conf"
+render_nsswitch "$run/nsswitch.conf"
+
+# --- the sandbox -------------------------------------------------------------
+
+unshare --user --map-auto --map-root-user -- \
+	"$libexec/namespace" "$run" "$@" 5>&5 6>&6 7>&7 &
+holder=$!
+
+# Our copies are what would keep the channels open after the holder dies.
+exec 5>&- 6>&- 7>&-
+
+wait "$holder"
+status=$?
+exit "$status"

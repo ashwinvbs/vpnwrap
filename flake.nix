@@ -46,6 +46,25 @@
           || rel == "libexec"
           || nixpkgs.lib.hasPrefix "libexec/" rel;
       };
+
+      # The tools the shell tree runs. The CLI's wrapper puts them on PATH and
+      # the scripts it starts inherit it, so a unit needs no PATH of its own.
+      runtimeInputs =
+        pkgs: with pkgs; [
+          bash
+          coreutils
+          curl
+          gawk
+          glibc
+          gnugrep
+          gnused
+          iproute2
+          nftables
+          procps
+          slirp4netns
+          util-linux
+          wireguard-tools
+        ];
     in
     {
       packages = forAllSystems (
@@ -54,26 +73,38 @@
           pkgs = import nixpkgs { inherit system; };
 
           # A provider script is a process the provisioner runs: its own
-          # closure, so the unit needs no PATH of its own.
+          # closure, so the provisioner's environment is not its business.
           piaProvider = pkgs.writeShellApplication {
             name = "pia";
             bashOptions = [
               "nounset"
               "pipefail"
             ];
-            runtimeInputs = [
-              pkgs.coreutils
-              pkgs.curl
-              pkgs.gnugrep
-              pkgs.gnused
-              pkgs.jq
+            runtimeInputs = with pkgs; [
+              coreutils
+              curl
+              gnugrep
+              gnused
+              jq
             ];
             text = builtins.readFile ./libexec/vpnwrap/providers/pia;
           };
-        in
-        {
-          default = pkgs.rustPlatform.buildRustPackage {
-            pname = "vpnwrap";
+
+          # The shell tree, installed with its own layout so the CLI finds
+          # common.sh and the provider script where it expects them.
+          shell = pkgs.runCommand "vpnwrap-shell" { } ''
+            mkdir -p $out/libexec/vpnwrap/providers $out/libexec/vpnwrap/certs
+            install -m 755 ${./bin/vpnwrap} $out/libexec/vpnwrap/vpnwrap
+            install -m 755 ${./libexec/vpnwrap/namespace} $out/libexec/vpnwrap/namespace
+            install -m 755 ${./libexec/vpnwrap/sandbox} $out/libexec/vpnwrap/sandbox
+            install -m 644 ${./libexec/vpnwrap/common.sh} $out/libexec/vpnwrap/common.sh
+            install -m 644 ${./libexec/vpnwrap/certs/ca.rsa.4096.crt} $out/libexec/vpnwrap/certs/ca.rsa.4096.crt
+            install -m 755 ${piaProvider}/bin/pia $out/libexec/vpnwrap/providers/pia
+            patchShebangs $out
+          '';
+
+          identity = pkgs.rustPlatform.buildRustPackage {
+            pname = "vpn-identity";
             version = "0.1.0";
             src = rustSrc;
             cargoLock.lockFile = ./Cargo.lock;
@@ -83,9 +114,9 @@
             ];
             # The crate's tests drive the provider script, which needs curl
             # and jq at run time.
-            nativeBuildInputs = [
-              pkgs.curl
-              pkgs.jq
+            nativeBuildInputs = with pkgs; [
+              curl
+              jq
             ];
             installPhase = ''
               runHook preInstall
@@ -93,11 +124,20 @@
               for bin in vpn-identity-provisioner vpn-identity-client; do
                 install -Dm755 target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/$bin $out/bin/$bin
               done
-              install -Dm755 ${piaProvider}/bin/pia $out/libexec/vpnwrap/providers/pia
-              install -Dm644 ${./libexec/vpnwrap/certs/ca.rsa.4096.crt} $out/libexec/vpnwrap/certs/ca.rsa.4096.crt
               runHook postInstall
             '';
           };
+        in
+        {
+          default = pkgs.runCommand "vpnwrap-0.1.0" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
+            mkdir -p $out/bin
+            makeWrapper ${pkgs.bash}/bin/bash $out/bin/vpnwrap \
+              --add-flags ${shell}/libexec/vpnwrap/vpnwrap \
+              --prefix PATH : ${pkgs.lib.makeBinPath (runtimeInputs pkgs)}
+            ln -s ${identity}/bin/vpn-identity-provisioner $out/bin/vpn-identity-provisioner
+            ln -s ${identity}/bin/vpn-identity-client $out/bin/vpn-identity-client
+            cp -r ${shell}/libexec $out/libexec
+          '';
         }
       );
 
@@ -113,9 +153,9 @@
               src = rustSrc;
               cargoLock.lockFile = ./Cargo.lock;
               # `cargo clippy` and `cargo fmt` need their components on PATH.
-              nativeBuildInputs = [
-                pkgs.clippy
-                pkgs.rustfmt
+              nativeBuildInputs = with pkgs; [
+                clippy
+                rustfmt
               ];
               doCheck = false;
               buildPhase = command;
@@ -127,9 +167,15 @@
           fmt = cargoCheck "check-fmt" "cargo fmt --all --check";
           clippy = cargoCheck "check-clippy" "cargo clippy --workspace --all-targets -- -D warnings";
           shellcheck = pkgs.runCommand "check-shellcheck" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
-            find ${shellSrc} -type f -not -path '*/certs/*' -print0 | xargs -0 shellcheck
+            find ${shellSrc} -type f -not -path '*/certs/*' -print0 |
+              xargs -0 shellcheck -x -P ${shellSrc}/libexec/vpnwrap
             touch $out
           '';
+          sandbox = import ./nix/tests/sandbox.nix {
+            inherit pkgs;
+            vpnwrap = self.packages.${system}.default;
+            testScript = builtins.readFile ./nix/tests/sandbox.py;
+          };
         }
       );
 
@@ -140,23 +186,19 @@
         in
         {
           default = pkgs.mkShell {
-            packages = with pkgs; [
-              cargo
-              rustc
-              clippy
-              rustfmt
-              shellcheck
-              nixfmt
-              curl
-              jq
-              iproute2
-              wireguard-tools
-              nftables
-              util-linux
-              libcap
-              slirp4netns
-              passt
-            ];
+            packages =
+              (runtimeInputs pkgs)
+              ++ (with pkgs; [
+                cargo
+                rustc
+                clippy
+                rustfmt
+                shellcheck
+                nixfmt
+                jq
+                libcap
+                passt
+              ]);
           };
         }
       );

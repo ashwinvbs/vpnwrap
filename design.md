@@ -68,29 +68,39 @@ VM. Do not treat this tool alone as a security boundary for untrusted code.
 
 ## 3. Architecture
 
-Three pieces, two of which are user-space processes:
+Four processes, none of them privileged:
 
 ``` text
-vpnwrap (CLI)                       vpnwrap-provisioner@<provider>
+vpnwrap (CLI, supervisor)           vpnwrap-provisioner@<provider>
   ├─ parses argv                            ├─ holds one provider secret
   ├─ generates a WireGuard keypair          ├─ mints/caches a provider token
   ├─ asks a provisioner for a peer config   ├─ registers the caller's public key
-  ├─ builds the sandbox                     └─ returns a peer config
-  ├─ starts the command
+  ├─ stages the configuration               └─ returns a peer config
+  ├─ forks the holder, forwards signals
   └─ tears down
         │
-        └── unprivileged user namespace + network namespace
-            ├─ vpnwrap0 (WireGuard, created inside)
-            ├─ tap0 (userspace stack: slirp4netns / pasta)
-            ├─ nft: default-deny, tunnel accepted, tap denied to the command
-            └─ resolv.conf bound over /etc/resolv.conf
+        └── user namespace (uid 0 inside) + network namespace
+            ├─ holder     uid 0 in the userns, host netns
+            ├─ child      uid 0 in the userns, its own netns and mount ns
+            │             └─ vpnwrap0 (WireGuard), nft, the command
+            └─ stack      uid 1 in the userns, host netns: slirp4netns
+                          └─ tap0 (created inside the child's netns)
 ```
 
 There is no broker. The CLI reaches a provisioner through
 `vpn-identity-client`, the client half of the one compiled component, which owns
-the wire format (§5.2). The CLI and the sandbox are shell scripts: they orchestrate `ip`, `wg-quick`, `nft`,
-`mount`, `setpriv`, `capsh` and the userspace stack, which is why no code of
-ours has to be compiled for them.
+the wire format (§5.2). The CLI, the holder and the child are shell scripts:
+they orchestrate `ip`, `wg-quick`, `nft`, `mount`, `setpriv` and the userspace
+stack, which is why no code of ours has to be compiled for them.
+
+The **holder** exists because of two facts that pull in opposite directions:
+the stack needs `CAP_SYS_ADMIN` in the child's user namespace to enter its
+network namespace, so it must be a member of that user namespace; and its own
+sockets must stay on the host's network path, so it must stay in the host
+network namespace. A process inside the child's network namespace cannot be
+both. So the holder creates the user namespace, forks the child into its own
+network namespace, and starts the stack at uid 1 in the user namespace but in
+the host network namespace.
 
 **Selection is client-side.** The CLI picks a provider socket at random from
 the provisioner socket directory; the provisioner picks a server at random from
@@ -280,22 +290,33 @@ The step-by-step sequence, the failure paths and the ruleset are in
 Inside the caller's own user namespace, where it legitimately holds
 `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`:
 
-1.  `unshare(CLONE_NEWUSER | CLONE_NEWNET | CLONE_NEWNS)` and map uids
-    (`newuidmap`: the caller's uid to root, the subuid range for the helper).
-2.  Bring up `lo`.
-3.  Create the WireGuard device **inside the namespace** (`ip link add
-    vpnwrap0 type wireguard`). No move is needed: the socket is created
-    where the device lives, and the namespace has an egress path (step 4).
-4.  Start the userspace network stack (`slirp4netns` or `pasta`), which creates
-    `tap0` in the namespace and carries the namespace's traffic over host
-    sockets it opens as the caller.
-5.  Configure the tunnel: `wg-quick up` on the merged configuration (the
-    provisioner's fragment plus the caller's `PrivateKey`).
-6.  Write the resolver file and bind it over `/etc/resolv.conf` in the private
-    mount namespace.
-7.  Install the nft ruleset (§6.2).
-8.  Verify (§6.3).
-9.  Exec the command as the caller's uid with no capabilities.
+1.  The CLI forks the **holder** under `unshare --user --map-auto
+    --map-root-user`: uid 0 in a new user namespace, still in the host network
+    namespace. `--map-auto` maps the caller's uid to 0 and their subordinate
+    range to 1.., which is where the stack's uid comes from.
+2.  The holder forks the **child** under `unshare --net --mount`: its own
+    network and mount namespaces, owned by that user namespace. The child
+    brings `lo` up and reports readiness.
+3.  The holder starts the **userspace stack** at uid 1 in the same user
+    namespace, in the host network namespace, handing it the child's network
+    namespace as an open descriptor: opening `/proc/<pid>/ns/net` needs ptrace
+    access, which uid 1 does not have, so the holder opens it while the two
+    still share a uid. `slirp4netns` forks, enters that namespace, creates and
+    configures `tap0`, and passes the descriptor back to its parent, which
+    carries the traffic over host sockets.
+4.  The holder releases the child, which waits for exactly that.
+5.  The child pins the endpoint to the stack's gateway (the underlay), brings
+    the tunnel up with `wg-quick`, sets the device's `fwmark`, and makes the
+    tunnel the default route. Routing is the sandbox's business, so `Table =
+    off` is forced into the fragment: `wg-quick`'s default installs policy
+    routing and an fwmark of its own, which would take the encapsulated packets
+    out of the mark the firewall trusts.
+6.  The child writes the resolver file and a `hosts: files dns` nsswitch file
+    and binds both over the host's in its private mount namespace, and replaces
+    nscd's socket with an empty file (§6.4).
+7.  The child installs the nft ruleset (§6.2).
+8.  The child verifies (§6.3).
+9.  The child drops every capability and `exec`s the command.
 
 The old design's "create the device on the host and move it into the
 namespace" exists only to keep the WireGuard socket on the host's network path.
@@ -316,17 +337,34 @@ inherits no capability and finds no usable path:
     bounding set is the load-bearing flag: a uid-0 process otherwise regains
     capabilities on `exec`. Without this the payload can add a route to `tap0`,
     delete the ruleset, or repoint the peer.
-2.  **The nft ruleset drops the payload's traffic on `tap0` by uid**, while
-    permitting the kernel's encapsulated WireGuard packets (which have no
-    socket). Default-deny output; accept `lo` and `vpnwrap0`; the tap is
-    the stack's business, not the payload's. The literal must be the caller's
-    *outer* uid (read `/proc/self/uid_map`), and how no-socket packets evaluate
-    must be verified, not assumed.
-3.  **The userspace stack runs at a different uid** (a subuid, with
-    `PR_SET_KEEPCAPS` retaining `CAP_NET_ADMIN`). It is the one long-lived
-    process holding a capability in the namespace; at the payload's uid the
-    payload could `ptrace` it and make it use its host sockets — a full egress
-    path around the tunnel.
+2.  **The nft ruleset admits only the tunnel's own packets on the tap, by
+    socket mark.** Default-deny output; accept `lo` and `vpnwrap0`; on `tap0`
+    accept only packets carrying the mark the sandbox set on the WireGuard
+    device, and drop everything else.
+
+    The discriminator cannot be the caller's uid, which is what an earlier
+    draft of this document said: the kernel creates the WireGuard socket in the
+    context of whoever configures the device, so its encapsulated packets carry
+    the *caller's* uid, and a `meta skuid != <caller>` rule dropped every
+    handshake. The mark is the right attribute. `SO_MARK` needs
+    `CAP_NET_ADMIN`, the payload has no capabilities at all, and the kernel
+    stamps the device's socket mark on every packet it encapsulates. It also
+    works for a root caller, which a uid rule would not.
+
+    The tap rule is not decoration: the stack gives the namespace a connected
+    route to `10.0.2.0/24`, so without it the payload could reach the stack's
+    gateway (`10.0.2.2`, the host's loopback) and its DNS proxy (`10.0.2.3`),
+    which is an egress path around the tunnel and a resolver leak.
+3.  **The userspace stack runs at a different uid**: uid 1 in the user
+    namespace, which is the first id of the caller's subordinate range outside
+    it, with `CAP_NET_ADMIN` and `CAP_SYS_ADMIN` as *ambient* capabilities
+    (`setpriv --reuid=1 --regid=1 --clear-groups --inh-caps=+net_admin,+sys_admin
+    --ambient-caps=+net_admin,+sys_admin`). Ambient is the only mechanism that
+    carries a capability across `exec` for a non-root process, and `capsh`
+    cannot do it: `--uid` drops the permitted set before the ambient raise.
+    It is the one long-lived process holding a capability in the namespace; at
+    the payload's uid the payload could `ptrace` it and make it use its host
+    sockets, which would be a full egress path around the tunnel.
 4.  **Verification runs before the `exec`** (§6.3). A failure tears the
     namespace down and the payload never starts.
 
@@ -336,8 +374,8 @@ nothing it does not already have as the caller. It was required in the earlier
 single-process design, where the process that built the namespace also held the
 capabilities.
 
-None of this needs a compiled launcher. `setpriv` makes invariant 1 hold and
-`capsh` makes invariant 3 hold; both are off-the-shelf tools. The only piece a
+None of this needs a compiled launcher: `setpriv` makes invariants 1 and 3 hold
+and `nft` makes invariant 2 hold, all off-the-shelf tools. The only piece a
 shell cannot do is `PR_SET_PDEATHSIG` (so that the sandbox dies with a
 `SIGKILL`ed supervisor), and that is an accepted gap in v1 — see
 [`cli-lifecycle.md`](./reference/cli-lifecycle.md) §7.
@@ -349,13 +387,19 @@ Before the command starts, verify from inside the namespace:
 -   the interface set is exactly `lo`, `vpnwrap0` and `tap0`;
 -   the tunnel has the expected address and the peer is configured
     (`wg show`);
--   the default route points at the tunnel;
--   the nft ruleset is loaded and default-deny;
--   the command's uid has no path to `tap0`;
--   a readiness probe through the tunnel succeeds — a DNS query for a name only
-    the provider's resolver answers, not ICMP (the userspace stack cannot carry
-    ICMP);
--   the command's own capability sets are empty.
+-   there is one default route, and it is the tunnel;
+-   the nft ruleset is loaded, default-deny, and carries the tap rule;
+-   the tunnel completes a handshake — triggered by the probe itself, and
+    waited for, because the first handshake can be lost while the provider's
+    side is still coming up and WireGuard retries it after `REKEY_TIMEOUT`
+    (5 s);
+-   a DNS query for the provider's probe name succeeds. It goes through the
+    resolver the provider named, which is only reachable through the tunnel;
+    it is asked with `getent -s dns`, so `/etc/hosts` cannot satisfy it, and
+    not with ICMP, which the userspace stack cannot carry;
+-   the command's own capability sets are empty — checked by running the same
+    wrapper around a no-op, because a process's capabilities can only be
+    observed by that process.
 
 Any failure tears down the namespace and the command never starts.
 
@@ -376,11 +420,28 @@ hit them first:
 | a qemu guest on a tap | needs a pre-created tap fd **and** forwarding plus forward rules in the namespace; today the forward chain is default-deny |
 | qemu with `-netdev user` | **works**: qemu's own NAT opens sockets inside the namespace, so the guest is tunneled |
 
-One channel is outside the sandbox's reach: the command shares the host's
-mount namespace, so filesystem Unix sockets (the session D-Bus, ssh-agent, and
-systemd-resolved's socket) remain reachable. A program that resolves names via
-resolved's API rather than `/etc/resolv.conf` therefore queries the **host's**
-resolver. That is a DNS leak the network namespace cannot see.
+Two channels are outside the network namespace's reach, because the command
+shares the host's mount namespace and filesystem Unix sockets stay reachable:
+
+-   **nscd.** glibc asks nscd *before* the NSS modules, over
+    `/run/nscd/socket`, and the host answers out of its own resolver. Left
+    alone this is a silent DNS leak on every lookup — it made a dead tunnel
+    look alive during development, because the readiness probe was answered
+    from the host's cache. The sandbox closes it by binding an empty file over
+    the socket, so lookups fall back to `files dns` and the bound
+    `resolv.conf`. It also forces `hosts: files dns` into the bound
+    `nsswitch.conf`, because NixOS's `mymachines` and `myhostname` answer out
+    of the host's `/run` and a `NOTFOUND` from either ends the lookup before
+    DNS is consulted.
+-   **resolved's own socket.** A program that resolves names through
+    systemd-resolved's API rather than `/etc/resolv.conf` queries the host's
+    resolver. That is a deliberate act, and the network namespace cannot see
+    it. The session D-Bus and ssh-agent are in the same class.
+
+`/sys/class/net` is also the host's view: it is a global sysfs, not a per-netns
+one, so the host's interface names are visible to the command. Nothing can be
+done with them — `ip` and the kernel's own lookups see only the namespace's
+interfaces — but they are visible.
 
 ## 7. Key handling
 
@@ -462,8 +523,9 @@ the self-service case.
 -   Secrets live in `/etc/vpnwrap/secrets/<provider>`, root-owned, outside
     the Nix store, never in the store or world-readable configuration.
 -   Host prerequisites: unprivileged user namespaces enabled, a subuid/subgid
-    range for each user who runs the CLI, and `slirp4netns` (or `passt`) in the
-    CLI's closure.
+    range for each user who runs the CLI, `newuidmap`/`newgidmap` on the
+    user's `PATH` (NixOS installs them as wrappers in `/run/wrappers/bin`), and
+    `slirp4netns` in the CLI's closure, which the package's wrapper provides.
 -   No `nixosConfiguration` may add users to the group automatically.
 
 ## 10. Testing strategy
@@ -520,11 +582,13 @@ Six stages, one patch each, each leaving the tree green.
     definite/unknown classification, 429 cooldown, no token or URL on stderr.
     Exit: hermetic tests against a stub provider API — token reuse and refresh,
     401 → clear and retry once, 429, refused, malformed. No live call.
-3.  **Sandbox scripts.** `libexec/vpnwrap/sandbox` (unshare, stack at uid 1 via
-    `capsh`, `wg-quick`, `resolv.conf` bind, the nft ruleset, verify,
-    `setpriv`, `exec`) and the supervisor loop in `bin/vpnwrap`. Exit: the VM
-    test asserts the four invariants, fail-closed behaviour and no leftovers.
-    This stage cannot be faked; do not replace its VM test with a fake.
+3.  **Sandbox scripts.** `libexec/vpnwrap/namespace` (the holder: user
+    namespace, child, stack at uid 1 via `setpriv`), `libexec/vpnwrap/sandbox`
+    (the child: `wg-quick`, routes, `resolv.conf` and `nsswitch.conf` binds,
+    nscd, the nft ruleset, verify, `setpriv`, `exec`), `libexec/vpnwrap/common.sh`
+    and the supervisor loop in `bin/vpnwrap`. Exit: the VM test asserts the
+    four invariants, fail-closed behaviour and no leftovers. This stage cannot
+    be faked; do not replace its VM test with a fake.
 4.  **CLI wiring.** argv, keypair, provider discovery and fallback on 10/13,
     configuration merge, sandbox invocation. Exit: end to end in the VM with
     the stub provider — the command's traffic traverses the tunnel, the
@@ -560,9 +624,18 @@ Resolved:
     is a directory listing and starting is lazy.
 -   The sandbox is an unprivileged user namespace with a userspace transport;
     the kernel transport is deferred with the helper.
--   The CLI, the supervisor and the sandbox child are shell scripts; the
-    identity crate is the only compiled component. The capability work is done
-    by `setpriv` and `capsh`.
+-   The CLI, the holder and the sandbox child are shell scripts; the identity
+    crate is the only compiled component. The capability work is done by
+    `setpriv` alone: the bounding-set drop for the payload and the ambient set
+    for the stack.
+-   A holder process inside the user namespace starts the stack, because the
+    stack needs `CAP_SYS_ADMIN` in that namespace and the host's network
+    namespace at the same time.
+-   `slirp4netns` is the stack: it keeps its data path in the host network
+    namespace and creates the tap in the child's, which is exactly the split
+    the sandbox needs. `pasta` is an alternative, not a requirement.
+-   The tap rule is a socket mark, not a uid: the kernel's encapsulated
+    packets carry the configuring process's uid.
 -   Selection: client picks the provider, provisioner picks the server, no
     weights.
 -   The sandbox confines network egress only; it is not a boundary for hostile
@@ -570,20 +643,20 @@ Resolved:
 
 Open:
 
--   Shell or a small binary for the launcher (invariants 3 and 4 need `prctl`
-    and capability juggling).
--   `slirp4netns` or `pasta` as the default stack.
 -   Whether a qemu tap (`-netdev tap`) is supported, which requires forwarding
     and a pre-created fd.
--   The readiness probe: which name the provider's resolver is guaranteed to
-    answer.
+-   The readiness probe name per provider: PIA's resolver answers public names,
+    so the fragment names one; a provider that cannot name a target fails
+    closed.
 -   Per-provider connection limits (Mullvad's device limit, IVPN's per-key
     sessions) and how a failure to obtain an identity is surfaced.
+-   `PR_SET_PDEATHSIG` for the orphan-on-`SIGKILL` gap; `setpriv --pdeathsig`
+    makes it reachable without a compiled shim.
 
 ## 13. Instructions to the implementation agent
 
--   Prefer `wg-quick`, `ip`, `nft`, `setpriv`, `capsh` and the userspace stack
-    over hand-rolled code. The scripts should read as the sequence in §6.1.
+-   Prefer `wg-quick`, `ip`, `nft`, `setpriv` and the userspace stack over
+    hand-rolled code. The scripts should read as the sequence in §6.1.
 -   Never put credentials, tokens or private keys in the Nix store, argv, the
     environment, logs or error text. The provisioner holds one secret; the
     caller holds one key.
@@ -632,8 +705,8 @@ vpnwrap/
 └── nix/
     ├── module.nix                     # template socket + service, one instance per provider
     └── tests/
-        ├── sandbox.py                 # the four invariants, fail-closed, no leftovers
-        └── provisioner.py             # identity round trip, group gate, no secrets
+        ├── sandbox.nix  sandbox.py    # the four invariants, fail-closed, no leftovers
+        └── provisioner.py             # socket activation, the group gate, no secrets
 ```
 
 Three rules that keep the shape honest:

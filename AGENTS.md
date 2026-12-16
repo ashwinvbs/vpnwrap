@@ -41,9 +41,10 @@ record the amendment in `design.md` rather than in a comment.
 | `nix/module.nix` | written and evaluates; **uncommitted until stage 5** |
 | `crates/vpn-identity` | done (stage 1) |
 | `libexec/vpnwrap/providers/pia` | done (stage 2) |
-| `bin/vpnwrap`, `libexec/vpnwrap/{common.sh,namespace,sandbox}` | not started (stages 3-4) |
-| `flake.nix` | done for stages 1-2 (packages, fmt, clippy, shellcheck); VM checks at stage 5 |
-| VM tests | not started (stages 3, 5) |
+| `libexec/vpnwrap/{common.sh,namespace,sandbox}`, `bin/vpnwrap` (supervisor) | done (stage 3) |
+| `bin/vpnwrap` (identity path) | not started (stage 4) |
+| `flake.nix` | done for stages 1-3 (packages, fmt, clippy, shellcheck, sandbox VM test) |
+| VM tests | `nix/tests/sandbox.{nix,py}` done (stage 3); provisioner test at stage 5 |
 
 ## Implementation order
 

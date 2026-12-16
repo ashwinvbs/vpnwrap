@@ -203,7 +203,10 @@ impl Sandbox {
             .env("TB_SECRET_FILE", self.secret())
             .env("TB_STATE_DIR", self.state())
             .env("TB_PIA_API", format!("{}/api/client/v2", provider.address))
-            .env("TB_PIA_SERVERS_URL", format!("{}/servers", provider.address))
+            .env(
+                "TB_PIA_SERVERS_URL",
+                format!("{}/servers", provider.address),
+            )
             .env("TB_PIA_ADDKEY_BASE", &provider.address)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -268,7 +271,10 @@ fn registration() -> Reply {
 }
 
 fn servers() -> Reply {
-    Reply::ok(format!("{SERVER_LIST}\n{signature}", signature = "x".repeat(64)))
+    Reply::ok(format!(
+        "{SERVER_LIST}\n{signature}",
+        signature = "x".repeat(64)
+    ))
 }
 
 fn token(token: &str) -> Reply {
@@ -316,7 +322,11 @@ fn a_registration_renders_a_wg_quick_fragment() {
         requests[0].body, "username=p1234567&password=correct-horse",
         "the mint sends a form body"
     );
-    assert!(requests[1].target.ends_with("/servers"), "{:?}", requests[1]);
+    assert!(
+        requests[1].target.ends_with("/servers"),
+        "{:?}",
+        requests[1]
+    );
 
     let addkey = &provider.addkeys()[0];
     assert!(
@@ -342,8 +352,12 @@ fn the_token_is_reused_between_requests() {
     ]);
     let sandbox = Sandbox::new("reuse");
 
-    sandbox.run(&provider, KEY).assert(0, "the first registration");
-    sandbox.run(&provider, KEY).assert(0, "the second registration");
+    sandbox
+        .run(&provider, KEY)
+        .assert(0, "the first registration");
+    sandbox
+        .run(&provider, KEY)
+        .assert(0, "the second registration");
 
     assert_eq!(provider.tokens_minted(), 1, "one mint for two requests");
     assert_eq!(provider.addkeys().len(), 2, "two registrations");
@@ -370,7 +384,11 @@ fn a_refused_token_is_renewed_once() {
     assert_eq!(provider.tokens_minted(), 2, "the token was renewed once");
     let addkeys = provider.addkeys();
     assert_eq!(addkeys.len(), 2, "{addkeys:?}");
-    assert!(addkeys[1].target.contains("token=tok-second"), "{:?}", addkeys[1]);
+    assert!(
+        addkeys[1].target.contains("token=tok-second"),
+        "{:?}",
+        addkeys[1]
+    );
 }
 
 #[test]
@@ -393,7 +411,9 @@ fn a_rate_limit_parks_the_provider() {
     let provider = Provider::start(vec![token(TOKEN), servers(), Reply::status(429)]);
     let sandbox = Sandbox::new("rate-limited");
 
-    sandbox.run(&provider, KEY).assert(10, "a rate-limited registration");
+    sandbox
+        .run(&provider, KEY)
+        .assert(10, "a rate-limited registration");
     assert!(
         sandbox.state_file("cooldown").exists(),
         "a 429 records a cooldown"
@@ -403,8 +423,16 @@ fn a_rate_limit_parks_the_provider() {
     let before = provider.requests().len();
     let outcome = sandbox.run(&provider, KEY);
     outcome.assert(10, "a request inside the cooldown");
-    assert_eq!(provider.requests().len(), before, "no request while cooling");
-    assert!(outcome.stderr.contains("cooling down"), "{:?}", outcome.stderr);
+    assert_eq!(
+        provider.requests().len(),
+        before,
+        "no request while cooling"
+    );
+    assert!(
+        outcome.stderr.contains("cooling down"),
+        "{:?}",
+        outcome.stderr
+    );
 }
 
 #[test]
@@ -422,7 +450,11 @@ fn an_unreachable_provider_is_definite() {
 
     let outcome = sandbox.run(&provider, KEY);
     outcome.assert(10, "an unreachable provider");
-    assert!(outcome.stderr.contains("unreachable"), "{:?}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("unreachable"),
+        "{:?}",
+        outcome.stderr
+    );
 }
 
 #[test]
@@ -444,7 +476,9 @@ fn a_registration_error_is_unknown() {
     let provider = Provider::start(vec![token(TOKEN), servers(), Reply::status(500)]);
     let sandbox = Sandbox::new("server-error");
 
-    sandbox.run(&provider, KEY).assert(11, "a 500 at registration");
+    sandbox
+        .run(&provider, KEY)
+        .assert(11, "a 500 at registration");
 }
 
 #[test]
@@ -452,7 +486,9 @@ fn a_malformed_registration_is_unknown() {
     let provider = Provider::start(vec![token(TOKEN), servers(), Reply::ok("{}")]);
     let sandbox = Sandbox::new("bad-registration");
 
-    sandbox.run(&provider, KEY).assert(11, "a registration without a status");
+    sandbox
+        .run(&provider, KEY)
+        .assert(11, "a registration without a status");
 }
 
 #[test]
@@ -500,7 +536,11 @@ fn a_missing_secret_is_definite() {
 
     let outcome = sandbox.run(&provider, KEY);
     outcome.assert(10, "a missing secret");
-    assert!(outcome.stderr.contains("no credentials"), "{:?}", outcome.stderr);
+    assert!(
+        outcome.stderr.contains("no credentials"),
+        "{:?}",
+        outcome.stderr
+    );
     assert_eq!(provider.requests().len(), 0, "nothing was sent");
 }
 
@@ -509,6 +549,8 @@ fn a_malformed_public_key_never_reaches_the_provider() {
     let provider = Provider::start(vec![]);
     let sandbox = Sandbox::new("bad-key");
 
-    sandbox.run(&provider, "not-a-key").assert(10, "a malformed key");
+    sandbox
+        .run(&provider, "not-a-key")
+        .assert(10, "a malformed key");
     assert_eq!(provider.requests().len(), 0, "nothing was sent");
 }

@@ -10,59 +10,70 @@ each step.
 
 | Actor | Implementation | Lives in | Does | Privileges |
 | --- | --- | --- | --- | --- |
-| **Supervisor** | shell (`bin/vpnwrap`) | host network namespace | fork, start the userspace stack, forward signals, tear down | none |
-| **Child** | shell (`libexec/vpnwrap/sandbox`) | its own user, network and mount namespaces | configure the tunnel, resolver and firewall, verify, `setpriv`, `exec` the command | `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` **inside its user namespace only, until the `exec`** |
-| **Userspace stack** | `slirp4netns` / `pasta` | host network namespace, tap inside the child's | carry the tunnel's encapsulated packets over host sockets | `CAP_NET_ADMIN` inside the child's namespace, at a **different uid** |
+| **Supervisor** | shell (`bin/vpnwrap`) | host user and network namespace | stage the files, fork the holder, forward signals, tear down | none |
+| **Holder** | shell (`libexec/vpnwrap/namespace`) | caller's user namespace (uid 0), host network namespace | fork the child, start the stack, supervise, report the status | `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` **inside the user namespace only** |
+| **Child** | shell (`libexec/vpnwrap/sandbox`) | caller's user namespace (uid 0), its own network and mount namespaces | configure the tunnel, resolver and firewall, verify, `setpriv`, `exec` the command | `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` **inside the user namespace only, until the `exec`** |
+| **Userspace stack** | `slirp4netns` | caller's user namespace (uid 1), host network namespace; tap inside the child's | carry the tunnel's encapsulated packets over host sockets | `CAP_NET_ADMIN`+`CAP_SYS_ADMIN` inside the user namespace, at a **different uid** |
 
-The split matters: only the child can configure networking, and only inside a
-namespace it owns. The supervisor cannot see the child's namespace; the stack
-can create a device in it without any host privilege because that namespace
-belongs to the caller's user namespace.
+The split matters. Only the child can configure its network namespace, and only
+inside a namespace the caller's user namespace owns. The supervisor cannot see
+the child's namespace. And the stack needs two things at once: membership of
+the caller's user namespace, to enter the child's network namespace; and the
+host's network namespace, because that is where its sockets have to live. That
+is why the holder exists: it is in the user namespace, so it can start the
+stack there, and it is in the host's network namespace, so the stack it starts
+stays there too.
 
-All three are orchestration: `ip`, `wg-quick`, `nft`, `mount`, `setpriv`,
-`capsh`, `slirp4netns`/`pasta`. No code of ours is compiled for any of them —
-The identity crate is the only compiled component in the project, and it is not
-involved in the sandbox at all.
+All four are orchestration: `ip`, `wg-quick`, `nft`, `mount`, `setpriv`,
+`slirp4netns`. No code of ours is compiled for any of them — the identity crate
+is the only compiled component in the project, and it is not involved in the
+sandbox at all.
 
 ## 2. End-to-end sequence
 
 ```mermaid
 sequenceDiagram
     autonumber
-    participant S as Supervisor (shell, host netns)
-    participant C as Child (shell, userns + netns + mountns)
-    participant U as Userspace stack (slirp/pasta, uid 1)
+    participant S as Supervisor (shell, host)
+    participant H as Holder (shell, userns, host netns)
+    participant C as Child (shell, userns, own netns)
+    participant U as Stack (slirp4netns, uid 1, host netns)
 
-    S->>S: write tb0.conf (0600) and resolv.conf
-    S->>C: fork, then unshare(USER|NET|MOUNT)
-    C->>C: map uids, bring up lo
-    C-->>S: ready (pid)
-    S->>U: spawn slirp --configure PID tap0 --ready-fd (as uid 1)
-    U->>C: create tap0 with address and default route
-    U-->>S: ready
-    S->>C: go
-    C->>C: wg-quick up tb0.conf
-    C->>C: bind resolv.conf over /etc/resolv.conf
+    S->>S: stage vpnwrap0.conf (0600), resolv.conf, nsswitch.conf
+    S->>H: unshare --user --map-auto --map-root-user
+    H->>C: unshare --net --mount, then the child script
+    C->>C: bring up lo, report ready
+    H->>H: open /proc/CHILD/ns/net (ptrace access, uid 0)
+    H->>U: setpriv --reuid=1 --ambient-caps=net_admin,sys_admin
+    U->>C: slirp forks, enters the netns, creates tap0, configures it
+    U-->>H: ready (--ready-fd)
+    H->>C: go
+    C->>C: pin the endpoint to the tap, wg-quick up (Table=off)
+    C->>C: wg set fwmark, default route via vpnwrap0
+    C->>C: bind resolv.conf + nsswitch.conf, close nscd's socket
     C->>C: nft -f rules
     C->>C: verify
     alt verification fails
-        C-->>S: exit non-zero
+        C-->>H: exit non-zero
+        H-->>S: exit non-zero (the command never started)
     else verification passes
         C->>C: setpriv (no capabilities), exec the command
-        C-->>S: exit status
+        C-->>H: exit status
+        H-->>S: exit status
     end
-    S->>U: kill
     S->>S: remove the runtime directory
 ```
 
 Two steps in that diagram are load-bearing and easy to get wrong:
 
-- **the stack comes up before `wg-quick`.** `wg-quick` pins the endpoint's route
-  to the *existing* default gateway, which is the tap. Bring the tunnel up
-  first and the handshake has no underlay.
-- **`ready-fd` is the only synchronisation point.** The supervisor cannot
-  inspect the child's namespace (it has no capability there), so it must learn
-  that the tap exists from the stack itself.
+- **the stack comes up before `wg-quick`.** The endpoint is pinned to the
+  stack's gateway before the default route moves to the tunnel; bring the
+  tunnel up first and the handshake has no underlay.
+- **`ready-fd` is the only synchronisation point.** The holder cannot inspect
+  the child's network namespace for the stack's benefit — uid 1 cannot open
+  `/proc/<pid>/ns/net` — so the holder opens that descriptor itself, while it
+  still shares the child's uid, and hands it over. The tap exists when the
+  stack says so, not when the holder guesses.
 
 ## 3. Phases
 
@@ -70,57 +81,69 @@ Two steps in that diagram are load-bearing and easy to get wrong:
 
 | Step | Operation | Enforces |
 | --- | --- | --- |
-| A1 | merge `PrivateKey` into the fragment → `tb0.conf`, mode `0600`, in a `0700` runtime dir | the key is never in argv or the environment |
+| A1 | merge `PrivateKey` into the fragment → `vpnwrap0.conf`, mode `0600`, in a `0700` runtime dir | the key is never in argv or the environment |
 | A2 | write `resolv.conf` with the provider's resolver | DNS goes through the tunnel |
-| A3 | write the nft ruleset | §5 |
+| A3 | write `nsswitch.conf` with `hosts: files dns` | the host's `mymachines`/`myhostname` cannot answer, and cannot end the lookup |
+| A4 | check the host prerequisites: a subordinate id range, and `newuidmap`/`newgidmap` on `PATH` | a clear failure instead of a `unshare` error |
 
 No `PR_SET_DUMPABLE` on the supervisor: it holds no capabilities, so a payload
 that traced it would gain nothing it does not already have as the caller.
 
-No `DNS=` line in `tb0.conf`: `wg-quick` writes `/etc/resolv.conf` directly and
-is not namespace-aware.
+No `DNS=` line in `vpnwrap0.conf`: `wg-quick` writes `/etc/resolv.conf`
+directly and is not namespace-aware.
 
-### B. Namespace (child)
-
-| Step | Operation | Enforces |
-| --- | --- | --- |
-| B1 | `unshare --user --map-auto --map-root-user --mount --net` | the caller is uid 0 **inside**; no capability exists outside |
-| B2 | `ip link set lo up` | the namespace is usable |
-| B3 | report `ready PID` to the supervisor, wait for `go` | the stack needs the pid; the tunnel needs the tap |
-| B4 | *(optional)* `PR_SET_PDEATHSIG` | the sandbox dies if the supervisor is `SIGKILL`ed; a shell cannot make this call, so it is deferred — see §7 |
-
-### C. Transport (supervisor starts, child waits)
+### B. Namespace (holder, then child)
 
 | Step | Operation | Enforces |
 | --- | --- | --- |
-| C1 | `capsh --keep=1 --user=1 --caps="cap_net_admin+ep" -- slirp4netns --configure PID tap0 --ready-fd=N` (or `pasta`) | invariant 3: an egress path whose process the payload cannot trace or signal |
-| C2 | wait for the readiness byte | the tap exists before `wg-quick` |
+| B1 | `unshare --user --map-auto --map-root-user` (holder) | the caller is uid 0 **inside**; the subordinate range becomes uid 1.. |
+| B2 | `unshare --net --mount` (child) | a network namespace owned by the user namespace, and a mount namespace to bind into |
+| B3 | `ip link set lo up`; `sysctl net.ipv6.conf.all.disable_ipv6=1` | the namespace is usable, and stays IPv4 |
+| B4 | report `ready`, wait for `go` | the child does not configure a tunnel before the tap exists |
+| B5 | *(deferred)* `PR_SET_PDEATHSIG` | the sandbox dies if the supervisor is `SIGKILL`ed; `setpriv --pdeathsig` makes this reachable without a compiled shim — see §7 |
 
-The tap lives in the child's namespace; the stack's own sockets live on the
-host, which is what gives the namespace an internet path at all.
+### C. Transport (holder starts, child waits)
+
+| Step | Operation | Enforces |
+| --- | --- | --- |
+| C1 | `exec 9</proc/CHILD/ns/net` | the descriptor is opened while holder and child share a uid; uid 1 could not open it |
+| C2 | `setpriv --reuid=1 --regid=1 --clear-groups --inh-caps=+net_admin,+sys_admin --ambient-caps=+net_admin,+sys_admin -- slirp4netns --netns-type=path ... /proc/self/fd/9 tap0` | invariant 3: an egress path whose process the payload cannot trace or signal |
+| C3 | wait for the readiness byte | the tap exists before the tunnel is configured |
+
+`setpriv`, not `capsh`: a capability survives `exec` for a non-root process
+only in the ambient set, and `capsh`'s `--uid` drops the permitted set before
+`--addamb` can raise it. `slirp4netns` forks, enters the child's namespace,
+creates and configures `tap0`, and passes the descriptor back to the parent —
+which is why its data path stays on the host's network path.
 
 ### D. Tunnel and network configuration (child)
 
 | Step | Operation | Enforces |
 | --- | --- | --- |
-| D1 | `wg-quick up tb0.conf` | device, address, MTU, default route via the tunnel, endpoint route via the tap |
-| D2 | `mount --bind $RUNDIR/resolv.conf /etc/resolv.conf` | the host's resolver is untouched |
-| D3 | `nft -f rules` | §5 |
+| D1 | `ip route add <endpoint>/32 via <stack gateway> dev tap0` | the encapsulated packets have an underlay before the default route moves |
+| D2 | force `Table = off` into the fragment, then `wg-quick up` | `wg-quick`'s own policy routing and fwmark would take the encapsulated packets out of the mark the firewall trusts |
+| D3 | `wg set vpnwrap0 fwmark 0x7670` | invariant 2: the only mark the tap accepts |
+| D4 | `ip route replace default dev vpnwrap0` | the tunnel is the default route, and the only one |
+| D5 | `mount --bind resolv.conf` and `nsswitch.conf` | the host's resolver is untouched |
+| D6 | bind an empty file over `/run/nscd/socket` | glibc asks nscd before the NSS modules, and the host answers: a DNS leak the namespace cannot see |
+| D7 | `nft -f rules` | §5 |
 
 ### E. Verify (child, before the command exists)
 
 | Step | Check |
 | --- | --- |
 | E1 | interface set is exactly `lo`, `vpnwrap0`, `tap0` |
-| E2 | the tunnel has its address and the peer (`wg show`) |
-| E3 | the default route is the tunnel |
+| E2 | the tunnel has its address and the peer the provider named (`wg show`) |
+| E3 | one default route, and it is the tunnel |
 | E4 | the ruleset is loaded, default-deny, and carries the tap rule |
-| E5 | a DNS query for a name only the provider's resolver answers succeeds (not ICMP --- the stack cannot carry it) |
+| E5 | the tunnel completes a handshake, and a DNS query for the provider's probe name answers — `getent -s dns`, so `/etc/hosts` and nscd cannot satisfy it, and not ICMP, which the stack cannot carry |
 | E6 | the capability drop works: run the same `setpriv` wrapper on a no-op and assert `CapEff` and `CapBnd` are zero |
 
-E6 is the awkward one: the command's own capability sets can only be observed
-by the command, so the check is made on an identical wrapper around a no-op
-before the real `exec`.
+E5 waits for the handshake rather than assuming it: the first handshake can be
+lost while the provider's side is still coming up, and WireGuard retries it
+after `REKEY_TIMEOUT` (5 s). E6 is the awkward one: the command's own
+capability sets can only be observed by the command, so the check is made on an
+identical wrapper around a no-op before the real `exec`.
 
 ### F. Hand-off
 
@@ -163,33 +186,34 @@ misconfigure its own namespace — add a route to the tap, or remove the ruleset
 That is the leak the drop closes, and the reason the builder must be our code
 and verification must pass before the `exec`.
 
-### G. Supervise and tear down (supervisor)
+### G. Supervise and tear down (holder, then supervisor)
 
 | Step | Operation |
 | --- | --- |
-| G1 | forward SIGINT/SIGTERM to the child's process group; on exit, kill the group and the stack |
-| G2 | on exit: kill the userspace stack, remove the runtime directory |
-| G3 | the namespace, device and tap die with the last process in them |
-| G4 | exit with the child's status: its code, or `128 + signal` |
+| G1 | the holder waits for the child *or* the stack; if the stack dies first it stops the command, because the namespace has lost its only network path |
+| G2 | the supervisor forwards `SIGINT`/`SIGTERM` to the holder, which forwards to the child and the stack |
+| G3 | on exit: the holder reaps both, the supervisor removes the runtime directory |
+| G4 | the namespace, device and tap die with the last process in them |
+| G5 | exit with the child's status: its code, or `128 + signal` |
 
 ## 4. Failure paths
 
 ```mermaid
 flowchart TD
-    A["identity ready"] --> B["prepare: tb0.conf, resolv.conf, rules"]
-    B --> C["unshare: userns + netns + mountns"]
+    A["identity ready"] --> B["prepare: vpnwrap0.conf, resolv.conf, nsswitch.conf"]
+    B --> C["unshare: userns (holder), netns + mountns (child)"]
     C -->|"fail"| T1["teardown: nothing to undo"]
-    C --> D["start stack, wait for tap"]
-    D -->|"fail"| T2["teardown: kill stack, remove rundir"]
-    D --> E["wg-quick up"]
-    E -->|"fail"| T3["teardown: kill stack, remove rundir; namespace dies"]
-    E --> F["bind resolv.conf, nft -f"]
+    C --> D["start stack, wait for the tap"]
+    D -->|"fail"| T2["teardown: kill the stack, the child; remove the rundir"]
+    D --> E["pin the endpoint, wg-quick up, mark, default route"]
+    E -->|"fail"| T3["teardown: kill the stack, the child; remove the rundir"]
+    E --> F["bind resolv.conf + nsswitch.conf, close nscd, nft -f"]
     F -->|"fail"| T3
     F --> G{"verify"}
     G -->|"fail"| T3
     G -->|"pass"| H["setpriv, exec the command"]
     H --> I["exit status"]
-    I --> J["kill stack, remove rundir"]
+    I --> J["kill the stack, remove the rundir"]
     T1 --> X["fail closed: the command never started"]
     T2 --> X
     T3 --> X
@@ -204,7 +228,8 @@ stack process and the runtime directory, both owned by the supervisor.
 ## 5. The ruleset
 
 Default-deny output; the command may use the tunnel and loopback, nothing else.
-The stack's traffic must pass while the command's must not.
+The stack's encapsulated packets must pass while everything the command sends
+to the tap must not.
 
 ``` nft
 table inet vpnwrap {
@@ -212,13 +237,15 @@ table inet vpnwrap {
     type filter hook output priority filter; policy drop;
     oifname "lo" accept
     oifname "vpnwrap0" accept
-    # kernel-encapsulated WireGuard packets have no socket; the command's do.
-    oifname "tap0" meta skuid != <caller-kuid> accept
+    # Only the tunnel's own packets: the WireGuard socket carries this mark,
+    # and SO_MARK needs CAP_NET_ADMIN, which the command does not have.
+    oifname "tap0" meta mark 0x7670 accept
   }
   chain input {
     type filter hook input priority filter; policy drop;
     iifname "lo" accept
     iifname "vpnwrap0" accept
+    iifname "tap0" accept
   }
   chain forward {
     type filter hook forward priority filter; policy drop;
@@ -226,19 +253,24 @@ table inet vpnwrap {
 }
 ```
 
-The tap rule is not decoration. `wg-quick` replaces the *default* route, but the
-tap's **connected** route (`10.0.2.0/24`) survives, so without it the command
-could reach `10.0.2.2` --- the stack's gateway --- and bypass the tunnel
-entirely.
+The tap rule is not decoration. The stack gives the namespace a **connected**
+route to `10.0.2.0/24`, so without it the command could reach `10.0.2.2` (the
+stack's gateway, which is the host's loopback) and `10.0.2.3` (its DNS proxy) —
+an egress path around the tunnel and a resolver leak. Both are also closed by
+`--disable-host-loopback` and `--disable-dns`; the rule is the enforcement, the
+flags are the second lock.
 
-Two details to settle when this is implemented:
+Input is accepted from all three interfaces, and that is not a hole: the
+decapsulated replies arrive on `vpnwrap0`, the encapsulated ones on `tap0`, and
+nothing can be *sent* through the input hook.
 
-- the literal is the caller's **outer** uid (read `/proc/self/uid_map`), because
-  `meta skuid` compares kernel uids, not namespace uids;
-- whether a packet with no socket evaluates `meta skuid` as `0` or as
-  "no match" decides the shape of the rule, and it must be tested rather than
-  assumed. A caller whose kuid is 0 is a separate edge case: `!= 0` would then
-  also exclude the kernel's packets.
+**The mark, not the uid.** An earlier draft said `meta skuid != <caller>`,
+reasoning that the kernel's encapsulated packets have no socket. They do have
+one, and the kernel creates it in the context of whoever configures the device,
+so its packets carry the configuring process's uid — measured on this host: the
+uid rule dropped every handshake and the tunnel never came up. The mark is the
+attribute that actually distinguishes the tunnel's packets, and it also works
+for a root caller, which a uid rule would not.
 
 ## 6. Why this is all shell
 
@@ -252,7 +284,7 @@ ends of that window are tool calls:
 | resolver | `mount --bind` |
 | firewall | `nft -f` |
 | capability drop | `setpriv --bounding-set=-all --inh-caps=-all --ambient-caps=-all --no-new-privs` |
-| uid-separated stack | `capsh --keep=1 --user=1 --caps="cap_net_admin+ep"` |
+| uid-separated stack | `setpriv --reuid=1 --regid=1 --clear-groups --inh-caps=+net_admin,+sys_admin --ambient-caps=+net_admin,+sys_admin` |
 | supervision | `$!`, `wait`, `trap`, `kill` |
 
 The one thing a shell cannot express is `PR_SET_DUMPABLE` / `PR_SET_PDEATHSIG`,
@@ -264,18 +296,17 @@ provisioner and its client — which is not involved in the sandbox at all.
 
 ## 7. Open items
 
-- **Stack choice**: `slirp4netns` or `pasta`. Both unprivileged; `pasta` is
-  faster, `slirp4netns` is more widely deployed.
-- **Probe target**: which name the provider's resolver is guaranteed to answer,
-  per provider.
-- **Root caller**: a caller whose outer uid is 0 breaks the `meta skuid !=`
-  discriminator; either refuse root or pick another attribute.
-- **Stack supervision**: the stack is a child of the supervisor; if it dies, the
-  tap loses its userspace stack and the tunnel's transport fails --- which fails
-  closed, but the command should be terminated rather than left running without
-  a network path.
-- **Orphans on `SIGKILL`**: without `PR_SET_PDEATHSIG` a `SIGKILL`ed supervisor
-  leaves the payload and the stack running *inside* the tunnel --- a resource
-  leak, not a traffic leak. Options: a ~15-line `prctl` shim, or a stale
-  process-group reaper that kills leftovers recorded in the runtime directory
-  at the next invocation.
+-   **Probe target**: which name the provider's resolver is guaranteed to
+    answer, per provider. PIA's answers public names, so the fragment names
+    one; a provider that cannot name a target fails closed rather than
+    skipping the probe.
+-   **Stack supervision**: the holder stops the command if the stack dies,
+    which is the fail-closed direction. It does not restart it.
+-   **Orphans on `SIGKILL`**: without `PR_SET_PDEATHSIG` a `SIGKILL`ed
+    supervisor leaves the holder, the payload and the stack running *inside*
+    the tunnel — a resource leak, not a traffic leak. `setpriv --pdeathsig`
+    is available and makes a compiled shim unnecessary; it is deferred to the
+    hardening stage.
+-   **`pasta`** as an alternative stack: it is a different way to satisfy the
+    same split, and nothing in the design depends on `slirp4netns` beyond the
+    netns-descriptor handoff.
