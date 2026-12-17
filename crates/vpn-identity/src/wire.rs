@@ -10,7 +10,7 @@ use std::io::{self, BufRead, Read, Write};
 /// Upper bound on a line or a body, so a peer cannot make us allocate without
 /// limit. A local socket with our own client; the limit is a guard, not a
 /// compatibility surface.
-pub const MAX_FRAME: usize = 64 * 1024;
+const MAX_FRAME: usize = 64 * 1024;
 
 /// Exit code for a usage or malformed-key error.
 pub const EXIT_USAGE: i32 = 12;

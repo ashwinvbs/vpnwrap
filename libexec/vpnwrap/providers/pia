@@ -5,18 +5,17 @@
 #
 #   stdin    the caller's WireGuard public key
 #   stdout   a wg-quick fragment: address, MTU, the provider's peer key and
-#            endpoint, allowed IPs, and `# vpnwrap:` directives for the
-#            resolver and the readiness probe
+#            endpoint, allowed IPs, and `# vpnwrap:` directives for the resolver
+#            and the readiness probe
 #   exit     0 configuration, 10 definite failure, 11 unknown outcome
 #
 # Nothing here may reach the caller except stdout and the exit code. stderr is
-# the journal's business, but its first line is repeated in the error the
-# caller sees, so it never carries a token or an addKey URL (design.md §5.3).
+# the journal's business, but its first line is repeated in the error the caller
+# sees, so it never carries a token or an addKey URL (design.md §5.3).
 #
 # Environment: systemd supplies CREDENTIALS_DIRECTORY and STATE_DIRECTORY, and
-# they are the only source of the credential and the token cache. The TB_PIA_*
-# overrides exist so the tests can point at a stub API; they are not a
-# user-facing interface.
+# they are the only source of the credential and the token cache. There are no
+# overrides: this script talks to the real API or to nothing.
 
 set -uo pipefail
 umask 077
@@ -38,9 +37,8 @@ libexec=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 10
 secret_file=${CREDENTIALS_DIRECTORY:-}/pia
 state_dir=${STATE_DIRECTORY:-}
 ca_file=$libexec/vpnwrap/certs/ca.rsa.4096.crt
-api=${TB_PIA_API:-https://www.privateinternetaccess.com/api/client/v2}
-servers_url=${TB_PIA_SERVERS_URL:-https://serverlist.piaservers.net/vpninfo/servers/v6}
-addkey_base=${TB_PIA_ADDKEY_BASE:-}
+api=https://www.privateinternetaccess.com/api/client/v2
+servers_url=https://serverlist.piaservers.net/vpninfo/servers/v6
 
 # The token is a JWT valid for 24 hours; refresh well inside that window.
 token_ttl=$((23 * 60 * 60))
@@ -65,7 +63,7 @@ token=
 curl_json() {
 	local url=$1 out=$2
 	shift 2
-	status=$(curl --silent --show-error \
+	status=$(curl --silent --show-error --ipv4 \
 		--connect-timeout 10 --max-time 30 --max-filesize 262144 \
 		--output "$out" --write-out '%{http_code}' \
 		--stderr "$work/curl.stderr" "$@" "$url")
@@ -88,8 +86,6 @@ json() {
 # --- secret ------------------------------------------------------------------
 
 read_secret() {
-	[[ -n ${CREDENTIALS_DIRECTORY:-} ]] ||
-		definite "no credential directory: CREDENTIALS_DIRECTORY is unset (systemd provides it)"
 	[[ -n $state_dir ]] ||
 		definite "no state directory: STATE_DIRECTORY is unset (systemd provides it)"
 	[[ -r $secret_file ]] || definite "no credentials for pia at $secret_file"
@@ -129,23 +125,6 @@ clear_token_cache() {
 	rm -f -- "$state_dir/token"
 }
 
-# Percent-encode a value for an application/x-www-form-urlencoded body. The
-# value stays in a shell variable: it must not appear in any argv.
-urlencode() {
-	local LC_ALL=C value=$1 encoded="" char i
-	for ((i = 0; i < ${#value}; i++)); do
-		char=${value:i:1}
-		case $char in
-		[a-zA-Z0-9.~_-]) encoded+=$char ;;
-		*)
-			printf -v char '%%%02X' "'$char"
-			encoded+=$char
-			;;
-		esac
-	done
-	printf '%s' "$encoded"
-}
-
 start_cooldown() {
 	printf '%s\n' "$(($(date +%s) + cooldown_seconds))" >"$state_dir/cooldown" 2>/dev/null || true
 }
@@ -163,17 +142,15 @@ check_cooldown() {
 	rm -f -- "$state_dir/cooldown"
 }
 
-# One mint, one body file: the credentials travel in a 0600 file, not in argv.
+# One mint. curl reads the credential from pipes (`--data-urlencode name@<(…)`),
+# so neither value is ever in argv or on disk: only the descriptor path is.
 mint_token() {
-	local body=$work/token.request reply=$work/token.reply rc attempt
-
-	printf 'username=%s&password=%s' \
-		"$(urlencode "$username")" "$(urlencode "$password")" >"$body"
+	local reply=$work/token.reply rc attempt
 
 	for attempt in 1 2; do
 		curl_json "$api/token" "$reply" \
-			--header 'Content-Type: application/x-www-form-urlencoded' \
-			--data-binary "@$body"
+			--data-urlencode username@<(printf '%s' "$username") \
+			--data-urlencode password@<(printf '%s' "$password")
 		rc=$?
 
 		if [[ $rc -ne 0 ]]; then
@@ -194,7 +171,6 @@ mint_token() {
 			token=$(json '.token // empty' <"$reply")
 			[[ -n $token ]] || definite "the provider's token response carried no token"
 			write_token_cache || definite "cannot write the token cache"
-			rm -f -- "$body"
 			return 0
 			;;
 		401 | 403) definite "the provider rejected the credentials" ;;
@@ -257,26 +233,25 @@ pick_server() {
 
 # --- registration ------------------------------------------------------------
 
-# The addKey URL carries the token in its query string, so it is built here and
-# never echoed. The certificate is issued for the server's `cn`, and the IP is
-# pinned with --resolve so a poisoned or missing record cannot redirect the
+# Register the caller's public key and read the peer configuration back.
+#
+# The token travels as a query parameter curl reads from a pipe, and the public
+# key from the shell, so neither the token nor an addKey URL is ever in argv or
+# in a log. The certificate is issued for the server's `cn`, and the IP is
+# pinned with --connect-to so a poisoned or missing record cannot redirect the
 # registration.
 #
 # Returns 0 on success, 2 when the token was refused (the caller re-mints
 # once), and exits otherwise.
 register() {
-	local rc url="$addkey_base" tls=()
-	[[ -n $url ]] || url="https://$server_cn:1337"
-	url="$url/addKey?pubkey=$public_key&token=$token"
+	local rc url="https://$server_cn:1337/addKey"
+	[[ -r $ca_file ]] || definite "no CA bundle at $ca_file"
 
-	case $url in
-	https://*) tls=(--proto '=https' --cacert "$ca_file" --resolve "$server_cn:1337:$server_ip") ;;
-	esac
-	if ((${#tls[@]})) && [[ ! -r $ca_file ]]; then
-		definite "no CA bundle at $ca_file"
-	fi
-
-	curl_json "$url" "$work/addkey" "${tls[@]}"
+	curl_json "$url" "$work/addkey" \
+		--get --proto '=https' --cacert "$ca_file" \
+		--connect-to "$server_cn::$server_ip:" \
+		--data-urlencode "pubkey=$public_key" \
+		--data-urlencode pt@<(printf '%s' "$token")
 	rc=$?
 	case $rc in
 	0) ;;
@@ -306,10 +281,13 @@ register() {
 	esac
 
 	peer_ip=$(json '.peer_ip // empty' <"$work/addkey")
-	peer_key=$(json '.peer_pubkey // empty' <"$work/addkey")
+	peer_key=$(json '.server_key // empty' <"$work/addkey")
 	peer_port=$(json '.server_port // empty' <"$work/addkey")
 	server_ip=$(json '.server_ip // empty' <"$work/addkey")
 	peer_dns=$(json '.dns_servers // [] | join(",")' <"$work/addkey")
+
+	# The provider may or may not include the prefix; the fragment adds it.
+	peer_ip=${peer_ip%%/*}
 
 	[[ $peer_ip =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || unknown "the registration response has no peer address"
 	[[ -n $peer_key ]] || unknown "the registration response has no peer key"

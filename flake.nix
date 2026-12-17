@@ -26,9 +26,7 @@
           || rel == "Cargo.toml"
           || rel == "Cargo.lock"
           || rel == "crates"
-          || nixpkgs.lib.hasPrefix "crates/" rel
-          || rel == "libexec"
-          || nixpkgs.lib.hasPrefix "libexec/" rel;
+          || nixpkgs.lib.hasPrefix "crates/" rel;
       };
 
       # The shell tree: the product, and the only thing shellcheck needs.
@@ -127,12 +125,6 @@
             cargoBuildFlags = [
               "--package"
               "vpn-identity"
-            ];
-            # The crate's tests drive the provider script, which needs curl
-            # and jq at run time.
-            nativeBuildInputs = with pkgs; [
-              curl
-              jq
             ];
             installPhase = ''
               runHook preInstall

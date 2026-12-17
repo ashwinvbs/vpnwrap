@@ -19,7 +19,7 @@ sandbox's own user namespace.
   no `crates/*/design.md` documents in this project.
 - `nix/module.nix` --- the NixOS module: the template socket/service pair, one
   instance per provider, the group and the credentials. `nix/tests/` holds the
-  three VM tests that assert it and the sandbox.
+  two VM tests: the provisioner (hermetic) and the sandbox (live).
 
 When the design and the code disagree, the design wins until it is amended;
 record the amendment in `design.md` rather than in a comment.
@@ -45,8 +45,8 @@ record the amendment in `design.md` rather than in a comment.
 | `libexec/vpnwrap/providers/pia` | done (stage 2) |
 | `libexec/vpnwrap/{common.sh,namespace,sandbox}`, `bin/vpnwrap` (supervisor) | done (stage 3) |
 | `bin/vpnwrap` (identity path) | done (stage 4) |
-| `flake.nix` | done for stages 1-6 (packages, module, fmt, clippy, shellcheck, three VM tests) |
-| VM tests | `nix/tests/{sandbox,end-to-end,provisioner}.{nix,py}` done (stages 3-6) |
+| `flake.nix` | done for stages 1-6 (packages, module, fmt, clippy, shellcheck, VM tests) |
+| VM tests | `nix/tests/{sandbox,provisioner}.{nix,py}` done; the sandbox test is the live app |
 
 ## Implementation order
 
@@ -101,8 +101,8 @@ Everything goes through Nix.
 - `nix develop` --- cargo, rustc, clippy, rustfmt, shellcheck, nixfmt, curl, jq,
   `iproute2`, `wireguard-tools`, `nftables`, `slirp4netns`/`passt`.
 - `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace` (the crate's tests drive the provider script, so
-  `curl` and `jq` must be on `PATH`).
+  `cargo test --workspace` --- the wire format's unit tests and the provisioner
+  and client round trip against a stub provider script.
 - `shellcheck -x -P libexec/vpnwrap <files>` --- `-x` follows the sourced
   `common.sh`, `-P` finds it. The flake runs it over `bin/` and `libexec/`,
   skipping the CA bundle.

@@ -30,8 +30,6 @@ tunnel. The command runs as you, with no capabilities; everything it sends
 leaves through the tunnel or not at all. Its exit status is vpnwrap's.
 
   --provider <name>  use this provisioner instead of choosing one at random
-  --socket-dir <d>   where the provisioner sockets live
-                     (default /run/vpnwrap/provisioners)
   --                 end of options; the command follows
 
 Exit status is the command's own (128 + signal if it was killed), or 1 if the
@@ -49,11 +47,6 @@ while (($#)); do
 	--provider)
 		[[ $# -ge 2 ]] || die "--provider needs a name"
 		provider=$2
-		shift 2
-		;;
-	--socket-dir)
-		[[ $# -ge 2 ]] || die "--socket-dir needs a directory"
-		socket_dir=$2
 		shift 2
 		;;
 	--)

@@ -226,8 +226,8 @@ vpn-identity-provisioner
   ├─ accept; log the peer uid/gid
   ├─ read the public key
   ├─ exec <the --provider script>        # public key on stdin
-  │    env: CREDENTIALS_DIRECTORY, STATE_DIRECTORY (from systemd; the
-  │         TB_PIA_* endpoint overrides exist for tests, not as an interface)
+  │    env: CREDENTIALS_DIRECTORY, STATE_DIRECTORY (from systemd; a provider
+  │         script has no other inputs and no overrides)
   ├─ stdout -> configuration body
   ├─ exit 0/10/11 -> status; stderr -> journal only
   └─ deadline -> unknown
@@ -255,9 +255,10 @@ PersistentKeepalive = 25
 # vpnwrap: probe = <name the provider's resolver answers>
 ```
 
-No `PrivateKey` (the caller adds it), no `DNS` (the caller binds its own
-`resolv.conf`; `wg-quick`'s `DNS=` writes the host's resolver and is not
-namespace-aware). The two comment directives are how provider knowledge
+No `PrivateKey` unless the provider supplies one (the CLI adds the caller's
+otherwise). A `DNS=` line is accepted and turned into the resolver file by the
+CLI, then stripped before `wg-quick` runs: `wg-quick`'s own handling writes the
+host's resolver and is not namespace-aware, so the sandbox does that itself. The two comment directives are how provider knowledge
 reaches the caller without leaving the provider script: `wg-quick` ignores
 comments, and the CLI reads them to write `resolv.conf` and to run the
 readiness probe. A provider that cannot name a probe target fails closed.
@@ -268,6 +269,11 @@ readiness probe. A provider that cannot name a probe target fails closed.
     `StateDirectory` (`0700`, owned by the service user), written atomically
     (temp file plus rename). It survives restarts and reboots, which is what
     keeps mints rare: one mint per token lifetime instead of one per boot.
+-   Neither the credential nor the token is ever in argv or on disk while a
+    request is in flight: `curl` reads both from pipes
+    (`--data-urlencode name@<(printf …)`), so the only thing an argument vector
+    or a process listing carries is a descriptor path. `/proc/<pid>/cmdline` is
+    world-readable, which is why this matters at all.
 -   The token is account-level authentication material at rest. The exposure is
     bounded to the provider's own service user and root — a dedicated user per
     provider is what makes that bound meaningful — and the script must never
@@ -572,21 +578,16 @@ the self-service case.
 -   **Unit / hermetic**: the provider contract against an in-process HTTP stub
     (token, server list, registration, 401, 429, malformed and refused
     responses); the config renderer; the nft ruleset generator.
--   **VM (`nixosTest`)**: three of them, each a NixOS guest and nothing
-    privileged on the development host.
-    -   `sandbox`: a stand-in WireGuard server, and the four invariants
-        asserted from inside — `CapEff`/`CapBnd` and the other sets are zero,
-        the interface set is exactly `lo`/`tap0`/`vpnwrap0`, the default route
-        is the tunnel, the probe answers through it, the tap and its DNS proxy
-        are unreachable, the stack's uid is 1 inside and the first subordinate
-        id outside, the exit status propagates, nothing is left behind, and
-        killing the stand-in server makes the next invocation fail closed
-        without starting the command.
-    -   `end-to-end`: the CLI with no configuration — three runs fetch an
-        origin through the tunnel with three distinct public keys, a definite
-        failure falls back to the other provider, an unknown outcome is
-        terminal, and the exit status propagates.
-    -   The sandbox test is the only live one: its tunnel is the endpoint in
+-   **VM (`nixosTest`)**: two of them, each a NixOS guest and nothing
+    privileged on the development host. One is live, one is hermetic.
+    -   `sandbox`: the four invariants asserted from inside — `CapEff`/`CapBnd`
+        and the other sets are zero, the interface set is exactly
+        `lo`/`tap0`/`vpnwrap0`, the default route is the tunnel, the resolver is
+        the one the fragment names, the tap and its DNS proxy are unreachable,
+        the stack's uid is 1 inside and the first subordinate id outside, the
+        exit status propagates, nothing is left behind after a `SIGKILL`ed
+        supervisor, and a missing identity means the command never starts.
+        It is the only live one: its tunnel is the endpoint in
         `nix/tests/providers/testvpn.conf`, so the guest needs internet. It is
         an **app**, not a check — `nix run .#apps.x86_64-linux.live-test` —
         because a sandboxed Nix build gives QEMU's user-mode network nothing to
@@ -595,20 +596,21 @@ the self-service case.
         It checks the guest's egress first and says so if there is none.
     -   `provisioner`: the module — systemd owns the socket (0660, group
         `vpnwrap`), the service is inactive until the first connection, a group
-        member gets a configuration, an outsider gets a transport failure, the
-        DynamicUser's token cache is 0600, the credential is a 0400 copy, and
-        neither the secret nor the token reaches the journal.
+        member gets the provider's answer byte for byte, an outsider gets a
+        transport failure, the DynamicUser's state file is 0600, the credential
+        is a 0400 copy, and neither the secret nor the provider's private key
+        reaches the journal.
 -   **`vpn-identity`**: a round-trip test that starts the provisioner against a
     stub provider script and drives it with the client — both ends in one test,
     because the format is private to the crate. It covers each status, the
     deadline → `unknown` rule, socket activation, and the exit-code mapping.
--   **Provider scripts**: against a stub provider API (a local HTTP server):
-    token reuse and refresh, 401 → clear and re-authenticate, 429 → cooldown,
-    definite versus unknown, and that no token or `addKey` URL reaches stderr.
-    The cases live in the crate's test suite, because the script is the other
-    side of the same contract. They speak plain HTTP to the stub, so the TLS
-    path — `--cacert` and the `cn` → IP `--resolve` pin — is exercised only by
-    the opt-in live check.
+-   **Provider scripts**: not unit-tested, deliberately. The stub-API harness
+    that drove `pia` through its classification cases is gone: it could only
+    reach the script through environment overrides, which meant the tests
+    exercised an invocation the deployed one never takes, and the script has no
+    overrides now. The cost is explicit — a change to `pia`'s classification or
+    its API calls is caught by the opt-in live check below or by review, not by
+    the gate — and it is the price of having one way to invoke a provider.
 -   **Integration**: everything else — the CLI, the VM suite — uses
     `vpn-identity-client` only. Nothing outside the crate speaks the socket.
 -   **Live provider check**: opt-in, bounded, one mint and one registration,
@@ -635,7 +637,10 @@ Six stages, one patch each, each leaving the tree green.
     `addKey` via `curl` with the vendored CA and the `cn` → IP mapping,
     definite/unknown classification, 429 cooldown, no token or URL on stderr.
     Exit: hermetic tests against a stub provider API — token reuse and refresh,
-    401 → clear and retry once, 429, refused, malformed. No live call.
+    401 → clear and retry once, 429, refused, malformed. No live call. That
+    harness was later removed, because it reached the script through
+    environment overrides the deployed invocation never takes; §10 says what
+    covers the script instead.
 3.  **Sandbox scripts.** `libexec/vpnwrap/namespace` (the holder: user
     namespace, child, stack at uid 1 via `setpriv`), `libexec/vpnwrap/sandbox`
     (the child: `wg-quick`, routes, `resolv.conf` and `nsswitch.conf` binds,
@@ -753,17 +758,17 @@ vpnwrap/
 │           ├── bin/provisioner.rs     # `vpn-identity-provisioner`
 │           └── bin/client.rs          # `vpn-identity-client`
 │       └── tests/
-│           ├── roundtrip.rs           # provisioner + client against a stub script
-│           └── provider_pia.rs        # the provider script against a stub provider API
+│           └── roundtrip.rs           # provisioner + client against a stub script
 ├── reference/
 │   ├── cli-lifecycle.md               # the CLI sequence, failure paths, ruleset
 │   └── providers.md                   # (planned) provider API notes
 └── nix/
     ├── module.nix                     # template socket + service, one instance per provider
     └── tests/
-        ├── sandbox.nix  sandbox.py    # the four invariants, fail-closed, no leftovers
-        ├── end-to-end.nix  end-to-end.py
-        │                              # argv, keypair, discovery, merge, the tunnel
+        ├── providers/
+        │   ├── testvpn                # the test-only backend
+        │   └── testvpn.conf           # its static answer
+        ├── sandbox.nix  sandbox.py    # the four invariants, teardown, fail-closed (live)
         └── provisioner.nix  provisioner.py
                                        # socket activation, the group gate, no secrets
 ```
@@ -781,7 +786,7 @@ Three rules that keep the shape honest:
   scripts use its binaries as processes: stdin, stdout, exit code.
 
 Checks that run in `nix flake check`: `shellcheck` over the shell tree, the
-identity crate's unit and round-trip tests, the two VM tests, `nixfmt`, and
-module evaluation. The provider scripts' hermetic tests (against a stub provider
-API) sit with the crate's, since they are the same contract from the other side.
+identity crate's unit and round-trip tests, the provisioner VM test, `nixfmt`,
+the `providers` check and module evaluation. The sandbox VM test is the live one
+and is an app, not a check (see §10).
 

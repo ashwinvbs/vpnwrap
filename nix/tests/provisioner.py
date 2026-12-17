@@ -2,8 +2,8 @@
 #
 # systemd owns the socket, so it exists before the service does and the service
 # starts on the first connection. The kernel enforces the group at connect; the
-# credential lives outside the store and is copied in by systemd; the token
-# cache lives in the unit's own state directory.
+# credential lives outside the store and is copied in by systemd; the provider's
+# state lives in the unit's own state directory.
 
 SOCKET = "/run/vpnwrap/provisioners/testvpn.sock"
 UNIT = "vpnwrap-provisioner@testvpn.service"
@@ -30,8 +30,6 @@ out = client.succeed(
     "runuser -u member -- vpn-identity-client --socket %s --key-file /tmp/member.pub"
     % SOCKET
 )
-assert "[Interface]" in out, out
-assert "Address = 10.104.11.187/32" in out, out
 # The provisioner passes the provider's stdout through untouched, so the answer
 # is the fixture byte for byte — including the private key testvpn carries.
 fixture = client.succeed("cat /etc/vpnwrap-test/providers/testvpn.conf")
@@ -48,9 +46,9 @@ uid = client.succeed("ps -o uid= -C vpn-identity-provisioner | tr -d ' '").strip
 assert uid not in ("", "0"), "the provisioner runs as %r" % uid
 
 # The provider's state is in the unit's state directory, private to the DynamicUser.
-token = "/var/lib/private/vpnwrap-provisioner/testvpn/last-key"
-client.wait_for_file(token, timeout=60)
-assert client.succeed("stat -c '%%a' %s" % token).strip() == "600", "the state file is not 0600"
+state = "/var/lib/private/vpnwrap-provisioner/testvpn/last-key"
+client.wait_for_file(state, timeout=60)
+assert client.succeed("stat -c '%%a' %s" % state).strip() == "600", "the state file is not 0600"
 
 # --- the group is the gate ----------------------------------------------------
 

@@ -98,8 +98,10 @@ Two steps in that diagram are load-bearing and easy to get wrong:
 No `PR_SET_DUMPABLE` on the supervisor: it holds no capabilities, so a payload
 that traced it would gain nothing it does not already have as the caller.
 
-No `DNS=` line in `vpnwrap0.conf`: `wg-quick` writes `/etc/resolv.conf`
-directly and is not namespace-aware.
+`DNS=` is accepted in the fragment and used for `resolv.conf` (the `# vpnwrap:
+dns` directive is the fallback), then stripped from `vpnwrap0.conf` before
+`wg-quick` runs: `wg-quick`'s own handling writes the host's `/etc/resolv.conf`
+and is not namespace-aware.
 
 ### B. Namespace (holder, then child)
 
