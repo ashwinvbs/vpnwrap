@@ -24,7 +24,6 @@ socket_dir=/run/vpnwrap/provisioners
 usage() {
 	cat <<'EOF'
 usage: vpnwrap [--provider <name>] [--] <command> [args...]
-       vpnwrap --config <file> [--] <command> [args...]
 
 Runs <command> in a network namespace whose only external path is a WireGuard
 tunnel. The command runs as you, with no capabilities; everything it sends
@@ -33,8 +32,6 @@ leaves through the tunnel or not at all. Its exit status is vpnwrap's.
   --provider <name>  use this provisioner instead of choosing one at random
   --socket-dir <d>   where the provisioner sockets live
                      (default /run/vpnwrap/provisioners)
-  --config <file>    skip the provisioner and use this wg-quick configuration,
-                     PrivateKey included
   --                 end of options; the command follows
 
 Exit status is the command's own (128 + signal if it was killed), or 1 if the
@@ -43,18 +40,12 @@ namespace.
 EOF
 }
 
-config=
 provider=
 private_key=
 public_key=
 
 while (($#)); do
 	case $1 in
-	--config)
-		[[ $# -ge 2 ]] || die "--config needs a file"
-		config=$2
-		shift 2
-		;;
 	--provider)
 		[[ $# -ge 2 ]] || die "--provider needs a name"
 		provider=$2
@@ -86,10 +77,6 @@ done
 	usage >&2
 	exit 1
 }
-
-if [[ -n $config && -n $provider ]]; then
-	die "--config and --provider answer the same question: pass one"
-fi
 
 # --- host prerequisites ------------------------------------------------------
 
@@ -240,18 +227,22 @@ require_subordinate_ids
 sweep_stale_directories
 run=$(mktemp -d "${TMPDIR:-/tmp}/vpnwrap.$$.XXXXXXXX") || die "cannot create a runtime directory"
 
-if [[ -n $config ]]; then
-	[[ -r $config ]] || die "cannot read $config"
-	# A configuration the caller already has: it carries its own key.
-	install -m 600 -- "$config" "$run/$VPNWRAP_INTERFACE.conf" ||
+generate_keypair
+fetch_configuration "$run/fragment"
+
+# A provider may answer with a configuration that already carries a private key
+# (the test backend does, so that its peer can be configured statically). The
+# caller's keypair is then unused, and the fragment has to be taken as it is:
+# the peer only accepts the key the provider chose.
+if [[ -n $(fragment_value "$run/fragment" interface privatekey) ]]; then
+	log "the provider supplied a private key; the caller's keypair is unused"
+	install -m 600 -- "$run/fragment" "$run/$VPNWRAP_INTERFACE.conf" ||
 		die "cannot stage the configuration"
 else
-	generate_keypair
-	fetch_configuration "$run/fragment"
 	merge_private_key "$run/fragment" "$run/$VPNWRAP_INTERFACE.conf"
-	rm -f -- "$run/fragment"
-	unset private_key
 fi
+rm -f -- "$run/fragment"
+unset private_key
 
 render_resolv_conf "$run/$VPNWRAP_INTERFACE.conf" "$run/resolv.conf"
 render_nsswitch "$run/nsswitch.conf"

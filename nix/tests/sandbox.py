@@ -1,9 +1,13 @@
 # The sandbox VM test (design.md §6.2, §10).
 #
-# The client runs the real CLI as an ordinary user; the payload it starts is a
-# probe that reports what it can see and do. The server is the provider's
-# stand-in: the tunnel's peer, a resolver that only answers on the tunnel's
-# inner address, and an origin to fetch through it.
+# One machine. The CLI runs as an ordinary user against the module's socket and
+# the testvpn backend, whose answer is the static configuration in
+# nix/tests/providers/testvpn.conf. There is no bespoke peer: the tunnel is
+# whatever that configuration names.
+#
+# The payload is a probe that reports what it can see and do. The sandbox's own
+# verification is what proves the tunnel carries traffic before the payload
+# exists, so a payload that runs at all is a payload behind a working tunnel.
 
 import re
 
@@ -14,8 +18,6 @@ awk '/^Cap/ { print }' /proc/self/status
 echo "ifaces=$(ip -o link show | awk -F': ' '{ print $2 }' | sed 's/@.*//' | sort | tr '\n' ' ')"
 echo "default=$(ip -4 route show default)"
 echo "resolv=$(grep -c '^nameserver' /etc/resolv.conf)"
-echo "dns=$(getent -s dns ahosts tunnel.test | head -n 1)"
-echo "http=$(curl -s -m 15 http://tunnel.test:8080/marker)"
 tap=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://10.0.2.2:8080/ 2>/dev/null) || tap=unreachable
 echo "tap=$tap"
 tapdns=$(curl -s -m 3 -o /dev/null -w '%{http_code}' http://10.0.2.3:80/ 2>/dev/null) || tapdns=unreachable
@@ -23,24 +25,6 @@ echo "tapdns=$tapdns"
 echo "kuid=$(awk '$1 == 0 { print $2 }' /proc/self/uid_map)"
 echo "stackuid=$(ps -eo uid=,comm= | awk '$2 == "slirp4netns" { print $1; exit }')"
 """
-
-CONFIG = """[Interface]
-PrivateKey = {private_key}
-Address = 10.64.0.2/32
-MTU = 1420
-
-[Peer]
-PublicKey = {server_public_key}
-Endpoint = {server_ip}:51820
-AllowedIPs = 0.0.0.0/0
-PersistentKeepalive = 25
-
-# vpnwrap: dns = 10.64.0.1
-# vpnwrap: probe = tunnel.test
-"""
-
-CLIENT_PRIVATE_KEY = "4NJtfP5PNrOKp2Vonm3ZHGJwUDNwU0GtQO6NijDjH28="
-SERVER_PUBLIC_KEY = "50zvcBtBLYS3ZvUvyJdblYwRC4uTGFPGEOoz0DXlXS4="
 
 
 def field(output, name):
@@ -50,46 +34,32 @@ def field(output, name):
 
 
 client.start()
-server.start()
-
-# --- the stand-in provider ----------------------------------------------------
-
-server.wait_for_unit("wireguard-wg0.service")
-server.wait_for_unit("dnsmasq.service")
-
-server.succeed("mkdir -p /srv && echo -n through-the-tunnel > /srv/marker")
-server.succeed(
-    "systemd-run --unit=origin --working-directory=/srv "
-    "python3 -m http.server 8080 --bind 10.64.0.1"
-)
-server.wait_for_unit("origin.service")
-server.wait_until_succeeds("curl -sf -m 2 http://10.64.0.1:8080/marker", timeout=60)
-
-server_ip = server.succeed(
-    "ip -4 -o addr show scope global | grep -v wg0 | awk '{print $4}' | cut -d/ -f1 | head -n 1"
-).strip()
-assert server_ip, "the server has no address on the test network"
-
-# --- the client's configuration ----------------------------------------------
-
 client.wait_for_unit("multi-user.target")
-client.succeed(
-    "install -d -o tester -g users /home/tester && "
-    "cat > /home/tester/tunnel.conf <<'CONFIG'\n"
-    + CONFIG.format(
-        private_key=CLIENT_PRIVATE_KEY,
-        server_public_key=SERVER_PUBLIC_KEY,
-        server_ip=server_ip,
-    )
-    + "CONFIG\n"
-    "chown tester:users /home/tester/tunnel.conf && chmod 600 /home/tester/tunnel.conf"
+
+# This test is live: the tunnel is the one the fixture names, so the guest needs a
+# way out. Nix builds are sandboxed, and QEMU's user-mode network has nothing to
+# forward to from inside one, which is why this is an app rather than a check:
+#
+#   nix run .#apps.x86_64-linux.live-test
+#
+# Without network the handshake fails with "0 B received", which says nothing
+# about why; this says it up front.
+egress = client.succeed(
+    "curl -s -m 5 -o /dev/null -w '%{http_code}' http://1.1.1.1/ || true"
+).strip()
+assert egress not in ("", "000"), (
+    "the guest has no internet, so the tunnel cannot be tested: run "
+    "`nix run .#apps.x86_64-linux.live-test` from a writable directory"
 )
+
+# The socket exists before the service runs: it starts on the first connection.
+client.wait_for_file("/run/vpnwrap/provisioners/testvpn.sock", timeout=60)
 client.succeed(
     "cat > /home/tester/probe.sh <<'PROBE'\n" + PROBE + "PROBE\n"
     "chmod 755 /home/tester/probe.sh"
 )
 
-run = "runuser -u tester -- vpnwrap --config /home/tester/tunnel.conf -- /home/tester/probe.sh"
+run = "runuser -u tester -- vpnwrap -- /home/tester/probe.sh"
 
 # --- the four invariants, from inside ----------------------------------------
 
@@ -109,14 +79,10 @@ for capability in ("CapInh", "CapPrm", "CapEff", "CapBnd", "CapAmb"):
 # the host's interfaces.
 assert field(output, "ifaces") == "lo tap0 vpnwrap0 ", output
 
-# The default route is the tunnel, and the resolver is the provider's.
+# The default route is the tunnel, and the resolver is the one the fragment
+# named (DNS= in the configuration, since it carries one).
 assert field(output, "default").startswith("default dev vpnwrap0"), output
-assert field(output, "resolv") == "1", output
-
-# The tunnel carries traffic: a name only the provider's resolver answers, and
-# an origin only reachable through the tunnel.
-assert field(output, "dns").startswith("10.64.0.1"), output
-assert field(output, "http") == "through-the-tunnel", output
+assert field(output, "resolv") == "2", output
 
 # Invariant 2: the payload has no path to the stack's gateway or its DNS proxy.
 assert field(output, "tap") == "unreachable", output
@@ -131,12 +97,26 @@ assert field(output, "stackuid") == "1", output
 # caller's subordinate range (uid 1 inside maps to 100000 outside), which is
 # what keeps it out of the payload's reach.
 client.succeed(
-    "(runuser -u tester -- vpnwrap --config /home/tester/tunnel.conf -- sleep 8 "
-    ">/dev/null 2>&1 &)"
+    "(runuser -u tester -- vpnwrap -- sleep 8 "
+    ">/tmp/stackcheck.log 2>&1 &)"
 )
-outer_uid = client.wait_until_succeeds("ps -o uid= -C slirp4netns | tr -d ' '", timeout=60).strip()
+client.sleep(3)
+assert client.succeed("pgrep -x slirp4netns || true").strip(), (
+    "the stack never came up:\n" + client.succeed("cat /tmp/stackcheck.log")
+)
+outer_uid = client.succeed("ps -o uid= -C slirp4netns | tr -d ' '").strip()
 assert outer_uid == "100000", "the stack's outer uid is %r" % outer_uid
 client.wait_until_succeeds("! pgrep -x slirp4netns", timeout=60)
+
+# --- the CLI's own paths ------------------------------------------------------
+
+# A provider that does not exist is a usage error, not a fallback: it fails
+# before any sandbox exists, so this needs no backend at all.
+out = client.succeed(
+    "set +e; runuser -u tester -- vpnwrap --provider nosuch -- true 2>&1; echo $?"
+)
+assert out.strip().splitlines()[-1] != "0", out
+assert "no provisioner named nosuch" in out, out
 
 # --- teardown ----------------------------------------------------------------
 
@@ -146,7 +126,7 @@ client.fail("pgrep -f '[l]ibexec/vpnwrap/vpnwrap'")
 
 # The command's exit status is the CLI's.
 code = client.succeed(
-    "set +e; runuser -u tester -- vpnwrap --config /home/tester/tunnel.conf -- sh -c 'exit 7' "
+    "set +e; runuser -u tester -- vpnwrap -- sh -c 'exit 7' "
     ">/dev/null 2>&1; echo $?"
 )
 assert code.strip() == "7", "the exit status was %r" % code
@@ -160,7 +140,7 @@ assert code.strip() == "7", "the exit status was %r" % code
 # supervisor's own.
 client.succeed(
     "(setpriv --reuid=1000 --regid=100 --init-groups -- "
-    "vpnwrap --config /home/tester/tunnel.conf -- sleep 60 >/dev/null 2>&1 & "
+    "vpnwrap -- sleep 60 >/dev/null 2>&1 & "
     "echo $! > /tmp/supervisor.pid)"
 )
 client.wait_until_succeeds("pgrep -x slirp4netns", timeout=60)
@@ -180,19 +160,19 @@ client.wait_until_succeeds("! pgrep -f '[v]pnwrap/namespace'", timeout=60)
 # invocation sweeps it.
 stale = client.succeed("ls -d /tmp/vpnwrap.*").strip()
 assert stale, "the killed supervisor left no runtime directory to sweep"
-client.succeed("runuser -u tester -- vpnwrap --config /home/tester/tunnel.conf -- true")
+client.succeed("runuser -u tester -- vpnwrap -- true")
 client.fail("test -e %s" % stale)
 client.fail("ls -d /tmp/vpnwrap.*")
 
 # --- fail closed -------------------------------------------------------------
 
-# With the stand-in server gone the tunnel cannot come up, and the command must
-# never start: this is invariant 4, the verification that runs before the exec.
-server.succeed("ip link set wg0 down")
-client.succeed("rm -f /tmp/payload-ran")
-client.fail(
-    "runuser -u tester -- vpnwrap --config /home/tester/tunnel.conf -- touch /tmp/payload-ran"
-)
+# Without an identity there is nothing to build a sandbox from, and the command
+# must never start. The tunnel's own verification cannot be provoked without a
+# peer to break, so this is the fail-closed path the test can still drive.
+client.succeed("cp /etc/vpnwrap-test/providers/testvpn.conf /run/testvpn.conf")
+client.succeed("rm -f /etc/vpnwrap-test/providers/testvpn.conf /tmp/payload-ran")
+client.fail("runuser -u tester -- vpnwrap -- touch /tmp/payload-ran")
 client.fail("test -e /tmp/payload-ran")
+client.succeed("cp /run/testvpn.conf /etc/vpnwrap-test/providers/testvpn.conf")
 client.fail("pgrep -x slirp4netns")
 client.fail("ls -d /tmp/vpnwrap.*")

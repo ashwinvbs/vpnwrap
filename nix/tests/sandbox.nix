@@ -1,13 +1,18 @@
 # vpnwrap --- the sandbox VM test
 #
-# Two machines: a stand-in WireGuard server (the provider's peer, its resolver
-# and an HTTP origin, all on the tunnel's inner address) and a client that runs
-# vpnwrap as an ordinary user. The assertions are the four invariants, the
-# fail-closed path, and teardown (design.md §6.2, §10).
+# One machine, no bespoke peer: the client runs the module with the testvpn
+# backend, whose answer is nix/tests/providers/testvpn.conf, and the tunnel is
+# whatever that configuration names. The assertions are the four invariants,
+# teardown, and the fail-closed path (design.md §6.2, §10).
 #
-# The keys below are test keys: they protect a stand-in server inside a VM and
-# nothing else. They are here rather than generated at run time so the server's
-# peer configuration can be declarative.
+# The test is live, so it needs the guest to have internet, which a sandboxed
+# Nix build does not give it. It is therefore an app, not a check:
+#
+#   nix run .#apps.x86_64-linux.live-test
+#
+# The fixture's identity is disposable and expires; when it does, the handshake
+# stops completing and this check goes red. That is the price of a live
+# backend.
 
 {
   pkgs,
@@ -15,54 +20,32 @@
   testScript,
 }:
 
-let
-  serverPrivateKey = "OML+fMO2lLnlwzQAUc2u9vVdQNDb4FSEqkru2gqNn3Y=";
-  clientPublicKey = "tIIKtboCeMpLcLd5XHbQdBxdu61ZQ/OCQhZPhKeKcCs=";
-in
 pkgs.testers.nixosTest {
   name = "vpnwrap-sandbox";
   inherit testScript;
 
-  nodes.server =
-    { ... }:
-    {
-      networking.firewall.allowedUDPPorts = [
-        53
-        51820
-      ];
-      networking.firewall.allowedTCPPorts = [ 8080 ];
-
-      # The provider's peer: the tunnel's inner address, a resolver that only
-      # answers there, and an origin to fetch through the tunnel.
-      networking.wireguard.interfaces.wg0 = {
-        ips = [ "10.64.0.1/24" ];
-        listenPort = 51820;
-        privateKeyFile = "${pkgs.writeText "wg-server.key" serverPrivateKey}";
-        peers = [
-          {
-            publicKey = clientPublicKey;
-            allowedIPs = [ "10.64.0.2/32" ];
-          }
-        ];
-      };
-
-      services.dnsmasq = {
-        enable = true;
-        settings = {
-          bind-dynamic = true;
-          listen-address = "10.64.0.1";
-          no-resolv = true;
-          no-hosts = true;
-          address = "/tunnel.test/10.64.0.1";
-        };
-      };
-
-      environment.systemPackages = [ pkgs.python3 ];
-    };
-
   nodes.client =
     { ... }:
     {
+      imports = [ ../../nix/module.nix ];
+
+      services.vpnwrap = {
+        enable = true;
+        package = vpnwrap;
+        providersDirectory = "/etc/vpnwrap-test/providers";
+        providers.testvpn = { };
+      };
+
+      # The provider runs from a unit with no PATH of its own, so it is installed
+      # with an absolute shebang — the same treatment writeShellApplication gives
+      # pia. The script and its configuration stay the source of truth in
+      # nix/tests/providers/.
+      environment.etc."vpnwrap-test/providers/testvpn".source = pkgs.writeShellScript "testvpn" (
+        pkgs.lib.removePrefix "#!/usr/bin/env bash\n" (builtins.readFile ./providers/testvpn)
+      );
+      environment.etc."vpnwrap-test/providers/testvpn.conf".source = ./providers/testvpn.conf;
+      environment.etc."vpnwrap/secrets/testvpn".text = "unused: testvpn needs no credential";
+
       environment.systemPackages = [
         vpnwrap
         pkgs.curl
@@ -74,6 +57,7 @@ pkgs.testers.nixosTest {
       # for the stack's uid are the host prerequisites (design.md §9).
       users.users.tester = {
         isNormalUser = true;
+        extraGroups = [ "vpnwrap" ];
         subUidRanges = [
           {
             startUid = 100000;

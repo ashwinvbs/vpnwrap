@@ -69,13 +69,20 @@ fragment_directive() {
 # resolv.conf <fragment> <output>: the provider's resolver, reachable only
 # through the tunnel. The search domain and the host's options are deliberately
 # not inherited.
+#
+# DNS= in the fragment is what a configuration written for wg-quick carries, so
+# it wins; the `# vpnwrap: dns` directive is the fallback for fragments that
+# name no resolver of their own. Either way the child strips DNS= before
+# wg-quick runs, so wg-quick never writes the host's resolver.
 render_resolv_conf() {
 	local fragment=$1 out=$2 dns server
-	dns=$(fragment_directive "$fragment" dns)
+	dns=$(fragment_value "$fragment" interface dns)
+	[[ -n $dns ]] || dns=$(fragment_directive "$fragment" dns)
 	[[ -n $dns ]] || die "the configuration names no resolver"
 	{
 		printf '# vpnwrap: the provider resolver, reachable only through the tunnel\n'
 		while IFS= read -r server; do
+			server=${server// /}
 			[[ -n $server ]] && printf 'nameserver %s\n' "$server"
 		done <<<"${dns//,/$'\n'}"
 		printf 'options timeout:2 attempts:2\n'

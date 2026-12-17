@@ -96,9 +96,12 @@ in
     systemd.tmpfiles.rules = [ "d /run/vpnwrap/provisioners 0755 root root -" ];
 
     # The template: `%i` is the provider name.
+    # No `wantedBy` on the template: systemd would try to instantiate it from
+    # sockets.target as `@sockets`, which then fails forever looking for a
+    # credential named after the target. Instances are enabled below, through
+    # the target's own `wants`.
     systemd.sockets."vpnwrap-provisioner@" = {
       description = "vpnwrap identity socket for %i";
-      wantedBy = [ "sockets.target" ];
       socketConfig = {
         ListenStream = "/run/vpnwrap/provisioners/%i.sock";
         SocketMode = "0660";

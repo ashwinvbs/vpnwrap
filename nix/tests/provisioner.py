@@ -5,8 +5,8 @@
 # credential lives outside the store and is copied in by systemd; the token
 # cache lives in the unit's own state directory.
 
-SOCKET = "/run/vpnwrap/provisioners/pia.sock"
-UNIT = "vpnwrap-provisioner@pia.service"
+SOCKET = "/run/vpnwrap/provisioners/testvpn.sock"
+UNIT = "vpnwrap-provisioner@testvpn.service"
 
 client.start()
 client.wait_for_unit("multi-user.target")
@@ -31,8 +31,11 @@ out = client.succeed(
     % SOCKET
 )
 assert "[Interface]" in out, out
-assert "Address = 10.66.0.2/32" in out, out
-assert "PrivateKey" not in out, "the provisioner never sees a private key"
+assert "Address = 10.104.11.187/32" in out, out
+# The provisioner passes the provider's stdout through untouched, so the answer
+# is the fixture byte for byte — including the private key testvpn carries.
+fixture = client.succeed("cat /etc/vpnwrap-test/providers/testvpn.conf")
+assert out.strip() == fixture.strip(), "the provisioner altered the provider's answer"
 
 # The first connection started the service, which is the point of the socket
 # unit: no timer, no polling, no always-on daemon.
@@ -44,10 +47,10 @@ assert client.succeed("systemctl show -p DynamicUser --value %s" % UNIT).strip()
 uid = client.succeed("ps -o uid= -C vpn-identity-provisioner | tr -d ' '").strip()
 assert uid not in ("", "0"), "the provisioner runs as %r" % uid
 
-# The token cache is in the unit's state directory, private to the DynamicUser.
-token = "/var/lib/private/vpnwrap-provisioner/pia/token"
+# The provider's state is in the unit's state directory, private to the DynamicUser.
+token = "/var/lib/private/vpnwrap-provisioner/testvpn/last-key"
 client.wait_for_file(token, timeout=60)
-assert client.succeed("stat -c '%%a' %s" % token).strip() == "600", "the token is not 0600"
+assert client.succeed("stat -c '%%a' %s" % token).strip() == "600", "the state file is not 0600"
 
 # --- the group is the gate ----------------------------------------------------
 
@@ -60,14 +63,16 @@ assert code.strip() == "13", "an outsider got %r, not a transport failure" % cod
 # --- no secret reaches the journal -------------------------------------------
 
 journal = client.succeed("journalctl -u %s --no-pager" % UNIT)
-for secret in ("puser", "ppass", "test-token"):
+for secret in ("unused: testvpn needs no credential", "QJeLcxMnHp0gQrPf3b105I0NsxoAxHaPWrxPIfWmSF4="):
     assert secret not in journal, "%r reached the journal" % secret
 
 # The credential is a copy systemd made, not a path the unit reads: it lives in
 # the service's own credential directory, 0400, and it is the secret.
-credential = "/run/credentials/%s/pia" % UNIT
+credential = "/run/credentials/%s/testvpn" % UNIT
 client.wait_for_file(credential, timeout=60)
 mode = int(client.succeed("stat -c '%%a' %s" % credential).strip(), 8)
 assert mode & 0o007 == 0, "the credential is world-accessible: %o" % mode
 assert mode & 0o400, "the credential is not readable by its owner: %o" % mode
-assert client.succeed("cat %s" % credential).strip() == "puser:ppass"
+assert (
+    client.succeed("cat %s" % credential).strip() == "unused: testvpn needs no credential"
+)

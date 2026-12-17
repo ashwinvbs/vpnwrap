@@ -134,9 +134,11 @@ throttled provider returns a definite error and the CLI tries the next socket.
 8.  On exit, everything is torn down: the namespace dies with its last process,
     the device with the namespace, and the keypair with the CLI.
 
-`--config <file>` is the escape hatch: it skips steps 1–4 and runs a
-configuration the caller already has. It is what the sandbox test uses, and it
-is honest — the caller owns the sandbox either way.
+A provider may answer with a configuration that already carries a `PrivateKey`.
+The CLI then takes the fragment as it is, logs that the caller's keypair is
+unused, and continues: the peer only accepts the key the provider chose. No
+production provider does this (§5.4); the test backend does, which is what lets
+the peer be configured statically (§10).
 
 ## 5. The provisioner
 
@@ -298,6 +300,12 @@ provider-generated private key material and is out of scope.
 
 PIA is the only production backend. Others are added only when they can be
 tested against the provider, and each is a separate unit.
+
+The one provider that answers with a private key is `testvpn`, and it is
+test-only: it lives in `nix/tests/providers/`, is never installed by the
+package, and exists so the infrastructure can be tested against a real peer
+whose configuration is static (§10). A check asserts that the package ships
+`pia` and nothing else.
 
 ## 6. The sandbox
 
@@ -578,6 +586,13 @@ the self-service case.
         origin through the tunnel with three distinct public keys, a definite
         failure falls back to the other provider, an unknown outcome is
         terminal, and the exit status propagates.
+    -   The sandbox test is the only live one: its tunnel is the endpoint in
+        `nix/tests/providers/testvpn.conf`, so the guest needs internet. It is
+        an **app**, not a check — `nix run .#apps.x86_64-linux.live-test` —
+        because a sandboxed Nix build gives QEMU's user-mode network nothing to
+        forward to (the handshake fails with `0 B received`), while `nix run`
+        builds the driver sandboxed and then executes it as a user, which does.
+        It checks the guest's egress first and says so if there is none.
     -   `provisioner`: the module — systemd owns the socket (0660, group
         `vpnwrap`), the service is inactive until the first connection, a group
         member gets a configuration, an outsider gets a transport failure, the

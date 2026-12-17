@@ -87,7 +87,8 @@ product. Do not defer them, and do not replace their tests with fakes.
 - **The wire format lives only in `crates/vpn-identity/src/wire.rs`.** Scripts use
   the binaries as processes: stdin, stdout, exit code.
 - **Do not add a provider that returns a private key** without revisiting
-  `design.md` §5.4.
+  `design.md` §5.4. `nix/tests/providers/testvpn` is the one exception: it is
+  test-only, never installed by the package, and a check asserts that.
 - **Do not reintroduce a broker**, an identity pool, or a privileged daemon
   without revisiting `design.md` §8.3.
 - Privileged and network behaviour is tested in a VM, never on a development
@@ -106,9 +107,15 @@ Everything goes through Nix.
   `common.sh`, `-P` finds it. The flake runs it over `bin/` and `libexec/`,
   skipping the CA bundle.
 - `nixfmt --check flake.nix nix/*.nix nix/tests/*.nix`.
-- `nix flake check` --- the full gate: the identity and provider tests,
-  `shellcheck`, `nixfmt`, and the three VM tests (sandbox, end-to-end,
-  provisioner).
+- `nix flake check` --- the gate: the identity and provider tests, `shellcheck`,
+  `nixfmt`, the `providers` check and the provisioner VM test. It needs no
+  network and no privileges.
+- `nix run .#apps.x86_64-linux.live-test` --- the live sandbox test. It is an
+  app and not a check because its tunnel is the endpoint in
+  `nix/tests/providers/testvpn.conf`: a sandboxed Nix build gives QEMU's
+  user-mode network nothing to forward to, while `nix run` builds the driver
+  sandboxed and then executes it as a user, which does. Run it from a writable
+  directory; it says so before starting if the guest has no network.
 
 ## Git
 

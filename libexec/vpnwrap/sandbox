@@ -24,9 +24,15 @@ set -uo pipefail
 run=${1:?the sandbox needs a runtime directory}
 shift
 
+# If we die before the holder gets a "ready", say so: the handshake channel is
+# held open at both ends, so a silent exit would look like a hang. The trap does
+# not survive the exec, which is the point.
+trap 'printf "failed\n" >&5 2>/dev/null' EXIT
+
 [[ -r $run/$VPNWRAP_INTERFACE.conf ]] || die "no configuration in $run"
 [[ -r $run/resolv.conf ]] || die "no resolver in $run"
 [[ -r $run/nsswitch.conf ]] || die "no nsswitch.conf in $run"
+
 
 # --- B: the namespace is ours, make it usable --------------------------------
 
@@ -59,11 +65,12 @@ gateway=$(ip -4 route show default |
 ip -4 route add "$endpoint_address/32" via "$gateway" dev "$VPNWRAP_TAP" ||
 	die "cannot pin the endpoint to the underlay"
 
-# Routing is the sandbox's business, not the fragment's. wg-quick's default
-# (`Table = auto`) installs policy routing and an fwmark of its own, which
-# would take the encapsulated packets out of the mark the firewall trusts, and
-# it would add a second default route. The fragment is rewritten in place so
-# that the interface keeps its name.
+# Routing and the resolver are the sandbox's business, not the fragment's.
+# wg-quick's default (`Table = auto`) installs policy routing and an fwmark of
+# its own, which would take the encapsulated packets out of the mark the
+# firewall trusts, and its `DNS=` writes the host's resolver through
+# resolvconf. Both lines are dropped; the fragment is rewritten in place so that
+# the interface keeps its name.
 awk '
 	/^[[:space:]]*\[/ {
 		section = tolower($0)
@@ -75,7 +82,7 @@ awk '
 	section == "[interface]" {
 		line = tolower($0)
 		gsub(/[[:space:]]/, "", line)
-		if (line ~ /^table=/) next
+		if (line ~ /^(table|dns)=/) next
 	}
 	{ print }
 	END { exit !added }
@@ -167,7 +174,7 @@ verify() {
 		sleep 1
 	done
 	[[ -n ${handshake:-} && $handshake != 0 ]] ||
-		die "the tunnel did not complete a handshake"
+		die "the tunnel did not complete a handshake: $(wg show "$VPNWRAP_INTERFACE" 2>&1 | tr '\n' ' ')"
 	timeout 15 getent -s dns ahostsv4 "$probe" >/dev/null ||
 		die "the tunnel does not answer for $probe"
 

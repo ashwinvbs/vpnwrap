@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# A test-only provider, and the only one that answers with a private key.
+#
+# It exists so the rest of the infrastructure can be tested against a real
+# WireGuard peer without a provider API: the answer is a static configuration
+# (testvpn.conf, in this directory), so the peer can be configured statically
+# and nothing has to register the caller's public key. The caller still
+# generates a keypair and still sends the public key; the CLI takes a fragment
+# that already carries a private key as it is, and says so.
+#
+# It is never installed by the package: the VM tests point the module's
+# providersDirectory at it, and a check asserts that production ships only pia.
+#
+# stdin    the caller's public key (validated, then unused)
+# stdout   testvpn.conf, with @ENDPOINT@ substituted
+# exit     0 configuration, 10 definite failure
+
+set -uo pipefail
+umask 077
+
+definite() {
+	printf 'testvpn: %s\n' "$1" >&2
+	exit 10
+}
+
+public_key=
+IFS= read -r public_key || true
+[[ $public_key =~ ^[A-Za-z0-9+/]{43}=$ ]] || definite "the caller sent no valid public key"
+
+# The credential is not used, but a provider without one is a misconfigured
+# unit: reading it keeps the LoadCredential wiring honest in the test.
+[[ -r ${CREDENTIALS_DIRECTORY:-}/testvpn ]] || definite "no credential for testvpn"
+
+# A provider that keeps state gets a state directory: record the run, so the
+# module's StateDirectory wiring is exercised without inventing a token cache.
+[[ -n ${STATE_DIRECTORY:-} ]] || definite "no state directory: STATE_DIRECTORY is unset"
+mkdir -p -- "$STATE_DIRECTORY" || definite "cannot create $STATE_DIRECTORY"
+printf '%s\n' "$public_key" >"$STATE_DIRECTORY/last-key" || definite "cannot write $STATE_DIRECTORY"
+
+# The configuration is the source of truth, and its absence is a definite
+# failure: the peer is static, so a missing file means the test is misconfigured.
+config=/etc/vpnwrap-test/providers/testvpn.conf
+[[ -r $config ]] || definite "no configuration at $config"
+[[ -s $config ]] || definite "the configuration at $config is empty"
+content=$(<"$config")
+[[ $content == *"[Interface]"* ]] || definite "no [Interface] section in $config"
+
+# @ENDPOINT@ is the one part of a configuration that cannot be known in advance:
+# the test writes the peer's address before starting the CLI. A configuration
+# with a fixed endpoint needs no file and is printed as it is. Comments do not
+# count, so the header above is not a use of the placeholder.
+needs_endpoint=0
+while IFS= read -r line || [[ -n $line ]]; do
+	[[ $line == \#* ]] && continue
+	[[ $line == *"@ENDPOINT@"* ]] && needs_endpoint=1
+done <"$config"
+
+endpoint=
+if ((needs_endpoint)); then
+	endpoint_file=/run/vpnwrap-test/endpoint
+	[[ -r $endpoint_file ]] || definite "no endpoint file at $endpoint_file"
+	IFS= read -r endpoint <"$endpoint_file" || true
+	[[ -n $endpoint ]] || definite "the endpoint file is empty"
+fi
+
+while IFS= read -r line || [[ -n $line ]]; do
+	# Comments are printed as they are: the header mentions the placeholder, and
+	# rewriting it there would make the answer differ from the file.
+	if [[ $line == \#* ]]; then
+		printf '%s\n' "$line"
+	else
+		printf '%s\n' "${line//@ENDPOINT@/$endpoint}"
+	fi
+done <"$config"

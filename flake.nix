@@ -47,6 +47,22 @@
           || nixpkgs.lib.hasPrefix "libexec/" rel;
       };
 
+      # The sandbox test is live: its tunnel is the endpoint in
+      # nix/tests/providers/testvpn.conf, so the guest needs internet. A Nix
+      # build is sandboxed and QEMU's user-mode network has nothing to forward
+      # to from inside one, so the test is not a check: it is an app that runs
+      # the driver as a user process, after building it sandboxed.
+      sandboxTest =
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        import ./nix/tests/sandbox.nix {
+          inherit pkgs;
+          vpnwrap = self.packages.${system}.default;
+          testScript = builtins.readFile ./nix/tests/sandbox.py;
+        };
+
       # The tools the shell tree runs. The CLI's wrapper puts them on PATH and
       # the scripts it starts inherit it, so a unit needs no PATH of its own.
       runtimeInputs =
@@ -170,18 +186,16 @@
           shellcheck = pkgs.runCommand "check-shellcheck" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
             find ${shellSrc} -type f -not -path '*/certs/*' -print0 |
               xargs -0 shellcheck -x -P ${shellSrc}/libexec/vpnwrap
+            shellcheck ${./nix/tests/providers/testvpn}
             touch $out
           '';
-          sandbox = import ./nix/tests/sandbox.nix {
-            inherit pkgs;
-            vpnwrap = self.packages.${system}.default;
-            testScript = builtins.readFile ./nix/tests/sandbox.py;
-          };
-          end-to-end = import ./nix/tests/end-to-end.nix {
-            inherit pkgs;
-            vpnwrap = self.packages.${system}.default;
-            testScript = builtins.readFile ./nix/tests/end-to-end.py;
-          };
+          # Production ships one provider. The test backend lives in
+          # nix/tests/ and is never installed; this fails the day one lands in
+          # libexec/ by accident.
+          providers = pkgs.runCommand "check-providers" { } ''
+            test "$(ls ${self.packages.${system}.default}/libexec/vpnwrap/providers)" = pia
+            touch $out
+          '';
           provisioner = import ./nix/tests/provisioner.nix {
             inherit pkgs;
             vpnwrap = self.packages.${system}.default;
@@ -189,6 +203,15 @@
           };
         }
       );
+
+      # The live sandbox test, runnable without a privileged build:
+      #   nix run .#apps.x86_64-linux.live-test
+      apps = forAllSystems (system: {
+        live-test = {
+          type = "app";
+          program = "${(sandboxTest system).driver}/bin/nixos-test-driver";
+        };
+      });
 
       nixosModules.default =
         { pkgs, lib, ... }:

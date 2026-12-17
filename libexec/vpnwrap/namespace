@@ -56,7 +56,8 @@ setpriv --pdeathsig=KILL -- \
 child=$!
 
 read -r -t 60 ready <&5 || die "the child never became ready"
-[[ $ready == ready ]] || die "unexpected message from the child: $ready"
+# The child's own stderr says why; this only turns a hang into a report.
+[[ $ready == ready ]] || die "the child failed before it was ready"
 
 # --- the stack: uid 1, host network namespace -------------------------------
 
