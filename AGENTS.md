@@ -42,7 +42,7 @@ record the amendment in `design.md` rather than in a comment.
 | `design.md`, `reference/cli-lifecycle.md` | done |
 | `nix/module.nix` | done (stage 5) |
 | `crates/vpn-identity` | done (stage 1) |
-| `libexec/vpnwrap/providers/pia` | done (stage 2) |
+| `libexec/vpnwrap/providers/pia/{provisioner,ca.rsa.4096.crt}` | done (stage 2) |
 | `libexec/vpnwrap/{common.sh,namespace,sandbox}`, `bin/vpnwrap` (supervisor) | done (stage 3) |
 | `bin/vpnwrap` (identity path) | done (stage 4) |
 | `flake.nix` | done for stages 1-6 (packages, module, fmt, clippy, shellcheck, VM tests) |
@@ -87,7 +87,7 @@ product. Do not defer them, and do not replace their tests with fakes.
 - **The wire format lives only in `crates/vpn-identity/src/wire.rs`.** Scripts use
   the binaries as processes: stdin, stdout, exit code.
 - **Do not add a provider that returns a private key** without revisiting
-  `design.md` §5.4. `nix/tests/providers/testvpn` is the one exception: it is
+  `design.md` §5.4. `nix/tests/providers/testvpn/` is the one exception: it is
   test-only, never installed by the package, and a check asserts that.
 - **Do not reintroduce a broker**, an identity pool, or a privileged daemon
   without revisiting `design.md` §8.3.
@@ -112,7 +112,7 @@ Everything goes through Nix.
   network and no privileges.
 - `nix run .#apps.x86_64-linux.live-test` --- the live sandbox test. It is an
   app and not a check because its tunnel is the endpoint in
-  `nix/tests/providers/testvpn.conf`: a sandboxed Nix build gives QEMU's
+  `nix/tests/providers/testvpn/testvpn.conf`: a sandboxed Nix build gives QEMU's
   user-mode network nothing to forward to, while `nix run` builds the driver
   sandboxed and then executes it as a user, which does. Run it from a writable
   directory; it says so before starting if the guest has no network.

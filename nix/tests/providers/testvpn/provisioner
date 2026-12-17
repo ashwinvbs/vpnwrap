@@ -37,9 +37,10 @@ IFS= read -r public_key || true
 mkdir -p -- "$STATE_DIRECTORY" || definite "cannot create $STATE_DIRECTORY"
 printf '%s\n' "$public_key" >"$STATE_DIRECTORY/last-key" || definite "cannot write $STATE_DIRECTORY"
 
-# The configuration is the source of truth, and its absence is a definite
-# failure: the peer is static, so a missing file means the test is misconfigured.
-config=/etc/vpnwrap-test/providers/testvpn.conf
+# The configuration is the source of truth and sits next to this script; its
+# absence is a definite failure, because the peer is static and a missing file
+# means the test is misconfigured.
+config=$(dirname -- "$0")/testvpn.conf
 [[ -r $config ]] || definite "no configuration at $config"
 [[ -s $config ]] || definite "the configuration at $config is empty"
 content=$(<"$config")

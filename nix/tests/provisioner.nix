@@ -24,6 +24,8 @@ pkgs.testers.nixosTest {
         package = vpnwrap;
         providersDirectory = "/etc/vpnwrap-test/providers";
         providers.testvpn = { };
+        # A provider whose secret the operator has not supplied yet.
+        providers.nosecret = { };
       };
 
       # The operator's side of the contract: a secret outside the store.
@@ -31,10 +33,12 @@ pkgs.testers.nixosTest {
         mode = "0400";
         text = "unused: testvpn needs no credential";
       };
-      environment.etc."vpnwrap-test/providers/testvpn".source = pkgs.writeShellScript "testvpn" (
-        pkgs.lib.removePrefix "#!/usr/bin/env bash\n" (builtins.readFile ./providers/testvpn)
-      );
-      environment.etc."vpnwrap-test/providers/testvpn.conf".source = ./providers/testvpn.conf;
+      environment.etc."vpnwrap-test/providers/testvpn/provisioner".source =
+        pkgs.writeShellScript "testvpn" (
+          pkgs.lib.removePrefix "#!/usr/bin/env bash\n" (builtins.readFile ./providers/testvpn/provisioner)
+        );
+      environment.etc."vpnwrap-test/providers/testvpn/testvpn.conf".source =
+        ./providers/testvpn/testvpn.conf;
 
       environment.systemPackages = [
         vpnwrap

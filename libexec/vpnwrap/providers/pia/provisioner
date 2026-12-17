@@ -32,11 +32,13 @@ unknown() {
 
 # --- configuration -----------------------------------------------------------
 
-libexec=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 10
+# The provider's own data sits next to this script: the certificate is the only
+# file it needs, and a second provider brings its own.
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd) || exit 10
 
 secret_file=${CREDENTIALS_DIRECTORY:-}/pia
 state_dir=${STATE_DIRECTORY:-}
-ca_file=$libexec/vpnwrap/certs/ca.rsa.4096.crt
+ca_file=$here/ca.rsa.4096.crt
 api=https://www.privateinternetaccess.com/api/client/v2
 servers_url=https://serverlist.piaservers.net/vpninfo/servers/v6
 

@@ -2,7 +2,7 @@
 #
 # One machine. The CLI runs as an ordinary user against the module's socket and
 # the testvpn backend, whose answer is the static configuration in
-# nix/tests/providers/testvpn.conf. There is no bespoke peer: the tunnel is
+# nix/tests/providers/testvpn/testvpn.conf. There is no bespoke peer: the tunnel is
 # whatever that configuration names.
 #
 # The payload is a probe that reports what it can see and do. The sandbox's own
@@ -169,10 +169,10 @@ client.fail("ls -d /tmp/vpnwrap.*")
 # Without an identity there is nothing to build a sandbox from, and the command
 # must never start. The tunnel's own verification cannot be provoked without a
 # peer to break, so this is the fail-closed path the test can still drive.
-client.succeed("cp /etc/vpnwrap-test/providers/testvpn.conf /run/testvpn.conf")
-client.succeed("rm -f /etc/vpnwrap-test/providers/testvpn.conf /tmp/payload-ran")
+client.succeed("cp /etc/vpnwrap-test/providers/testvpn/testvpn.conf /run/testvpn.conf")
+client.succeed("rm -f /etc/vpnwrap-test/providers/testvpn/testvpn.conf /tmp/payload-ran")
 client.fail("runuser -u tester -- vpnwrap -- touch /tmp/payload-ran")
 client.fail("test -e /tmp/payload-ran")
-client.succeed("cp /run/testvpn.conf /etc/vpnwrap-test/providers/testvpn.conf")
+client.succeed("cp /run/testvpn.conf /etc/vpnwrap-test/providers/testvpn/testvpn.conf")
 client.fail("pgrep -x slirp4netns")
 client.fail("ls -d /tmp/vpnwrap.*")

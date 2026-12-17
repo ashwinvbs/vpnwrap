@@ -32,12 +32,37 @@ out = client.succeed(
 )
 # The provisioner passes the provider's stdout through untouched, so the answer
 # is the fixture byte for byte — including the private key testvpn carries.
-fixture = client.succeed("cat /etc/vpnwrap-test/providers/testvpn.conf")
+fixture = client.succeed("cat /etc/vpnwrap-test/providers/testvpn/testvpn.conf")
 assert out.strip() == fixture.strip(), "the provisioner altered the provider's answer"
 
 # The first connection started the service, which is the point of the socket
 # unit: no timer, no polling, no always-on daemon.
 client.wait_for_unit(UNIT, timeout=60)
+
+# --- a provider with no secret has no socket ----------------------------------
+
+# The socket unit carries ConditionPathExists on the operator's secret, so a
+# provider whose secret is missing is never listening: discovery cannot find it,
+# and nothing is told a provider exists until it can serve.
+client.fail("test -e /run/vpnwrap/provisioners/nosecret.sock")
+assert (
+    client.succeed(
+        "systemctl show -p ConditionResult --value vpnwrap-provisioner@nosecret.socket"
+    ).strip()
+    == "no"
+), "the socket for a provider with no secret was started"
+assert (
+    client.succeed(
+        "systemctl show -p ConditionResult --value vpnwrap-provisioner@testvpn.socket"
+    ).strip()
+    == "yes"
+), "the socket for a provider with a secret was skipped"
+
+# Supplying the secret and starting the socket is enough: the condition is
+# evaluated at start, not at boot.
+client.succeed("echo 'unused: testvpn needs no credential' > /etc/vpnwrap/secrets/nosecret")
+client.succeed("systemctl start vpnwrap-provisioner@nosecret.socket")
+client.wait_for_file("/run/vpnwrap/provisioners/nosecret.sock", timeout=30)
 
 # --- the unit's shape ---------------------------------------------------------
 

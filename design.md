@@ -547,7 +547,7 @@ the self-service case.
                                    SocketMode=0660, SocketGroup=vpnwrap
     vpnwrap-provisioner@.service   DynamicUser, StateDirectory=vpnwrap-provisioner/%i
                                    LoadCredential=%i:/etc/vpnwrap/secrets/%i
-                                   ExecStart=… vpn-identity-provisioner --provider %i
+                                   ExecStart=… --provider …/providers/%i/provisioner
     ```
 
     The socket is systemd's, so it exists before the service starts and the
@@ -555,6 +555,13 @@ the self-service case.
     `vpnwrap-provisioner@<provider>.socket` to `sockets.target.wants` — not by
     defining `systemd.sockets."…@<provider>"`, which would emit a unit file
     that shadows the template.
+-   **A provider with no secret has no socket.** The template carries
+    `ConditionPathExists` on the operator's secret, so a provider whose secret
+    is missing is skipped: no socket, nothing for discovery to find, and a
+    failed condition in `systemctl status` rather than a provider that accepts a
+    connection and then breaks. Supplying the secret later takes a
+    `systemctl start` of the socket, because the condition is evaluated when the
+    unit starts.
 -   `/run/vpnwrap/provisioners` is created once by tmpfiles (`0755 root:root`);
     a shared `RuntimeDirectory` would change owner as instances start and stop.
 -   `services.vpnwrap.providersDirectory` defaults to the package's own
@@ -588,7 +595,7 @@ the self-service case.
         exit status propagates, nothing is left behind after a `SIGKILL`ed
         supervisor, and a missing identity means the command never starts.
         It is the only live one: its tunnel is the endpoint in
-        `nix/tests/providers/testvpn.conf`, so the guest needs internet. It is
+        `nix/tests/providers/testvpn/testvpn.conf`, so the guest needs internet. It is
         an **app**, not a check — `nix run .#apps.x86_64-linux.live-test` —
         because a sandboxed Nix build gives QEMU's user-mode network nothing to
         forward to (the handshake fails with `0 B received`), while `nix run`
@@ -632,7 +639,7 @@ Six stages, one patch each, each leaving the tree green.
     deadline → `unknown`, stderr to the journal), `bin/client.rs`. Flake with
     `packages.default` and fmt/clippy/test checks. Exit: the round trip against
     a stub provider script, every status covered.
-2.  **PIA provider script.** `libexec/vpnwrap/providers/pia`: secret from
+2.  **PIA provider script.** `libexec/vpnwrap/providers/pia/provisioner`: secret from
     `$CREDENTIALS_DIRECTORY`, token file in `$STATE_DIRECTORY`, server list,
     `addKey` via `curl` with the vendored CA and the `cn` → IP mapping,
     definite/unknown classification, 429 cooldown, no token or URL on stderr.
@@ -746,10 +753,10 @@ vpnwrap/
 │   ├── common.sh                      # shell: config merge, resolv.conf, nsswitch, ruleset, logging
 │   ├── namespace                      # shell: userns holder; forks the child and the uid-1 stack
 │   ├── sandbox                        # shell: child; configure, verify, setpriv, exec
-│   ├── certs/
-│   │   └── ca.rsa.4096.crt            # the provider's CA, vendored (not a secret)
 │   └── providers/
-│       └── pia                        # shell: secret, token, server list, addKey, fragment
+│       └── pia/
+│           ├── provisioner            # shell: secret, token, server list, addKey, fragment
+│           └── ca.rsa.4096.crt        # the provider's CA, vendored (not a secret)
 ├── crates/
 │   └── vpn-identity/                  # Rust, std + libc
 │       ├── Cargo.toml
@@ -778,10 +785,12 @@ Three rules that keep the shape honest:
 - **`bin/` and `libexec/` are the product; `crates/` is one crate.** If a second
   compiled component appears (the `PDEATHSIG` shim), it goes in `crates/` next
   to `vpn-identity`, not into the shell tree.
-- **Provider logic only in `libexec/vpnwrap/providers/`.** A provider
-  script prints the wg-quick fragment on stdout and signals the outcome with
-  its exit code (0 / 10 / 11); it never speaks the socket and never prints a
-  token or an `addKey` URL.
+- **Provider logic only in `libexec/vpnwrap/providers/<provider>/`.** Each
+  provider is a directory holding a `provisioner` script and the files it needs
+  (a CA, for PIA), so nothing it depends on lives somewhere else. The script
+  prints the wg-quick fragment on stdout and signals the outcome with its exit
+  code (0 / 10 / 11); it never speaks the socket and never prints a token or an
+  `addKey` URL.
 - **The identity crate is the only thing that knows the wire format.** The
   scripts use its binaries as processes: stdin, stdout, exit code.
 

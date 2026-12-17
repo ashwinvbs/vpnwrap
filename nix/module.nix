@@ -59,7 +59,8 @@ in
       default = "${cfg.package}/libexec/vpnwrap/providers";
       defaultText = lib.literalExpression "\${config.services.vpnwrap.package}/libexec/vpnwrap/providers";
       description = ''
-        Directory holding one script per provider, named after the provider.
+        Directory holding one directory per provider, named after the provider
+        and containing its `provisioner` script and whatever that script needs.
         The default is the package's own; point it elsewhere to add a provider
         without rebuilding the package.
       '';
@@ -102,6 +103,13 @@ in
     # the target's own `wants`.
     systemd.sockets."vpnwrap-provisioner@" = {
       description = "vpnwrap identity socket for %i";
+      # A provider with no secret is not a provider. Without this the socket
+      # would exist and every caller would learn the truth only after
+      # connecting; with it the socket is never created, discovery does not find
+      # it, and the unit reports a failed condition instead of a broken
+      # provider. Adding the secret later takes a `systemctl start` of the
+      # socket: the condition is evaluated when the unit starts.
+      unitConfig.ConditionPathExists = "${cfg.secretsDirectory}/%i";
       socketConfig = {
         ListenStream = "/run/vpnwrap/provisioners/%i.sock";
         SocketMode = "0660";
@@ -119,7 +127,7 @@ in
       after = [ "network-online.target" ];
 
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/vpn-identity-provisioner --provider ${cfg.providersDirectory}/%i";
+        ExecStart = "${cfg.package}/bin/vpn-identity-provisioner --provider ${cfg.providersDirectory}/%i/provisioner";
 
         DynamicUser = true;
         # The token file survives restarts and reboots: one mint per token

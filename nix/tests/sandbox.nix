@@ -1,7 +1,7 @@
 # vpnwrap --- the sandbox VM test
 #
 # One machine, no bespoke peer: the client runs the module with the testvpn
-# backend, whose answer is nix/tests/providers/testvpn.conf, and the tunnel is
+# backend, whose answer is nix/tests/providers/testvpn/testvpn.conf, and the tunnel is
 # whatever that configuration names. The assertions are the four invariants,
 # teardown, and the fail-closed path (design.md §6.2, §10).
 #
@@ -40,10 +40,12 @@ pkgs.testers.nixosTest {
       # with an absolute shebang — the same treatment writeShellApplication gives
       # pia. The script and its configuration stay the source of truth in
       # nix/tests/providers/.
-      environment.etc."vpnwrap-test/providers/testvpn".source = pkgs.writeShellScript "testvpn" (
-        pkgs.lib.removePrefix "#!/usr/bin/env bash\n" (builtins.readFile ./providers/testvpn)
-      );
-      environment.etc."vpnwrap-test/providers/testvpn.conf".source = ./providers/testvpn.conf;
+      environment.etc."vpnwrap-test/providers/testvpn/provisioner".source =
+        pkgs.writeShellScript "testvpn" (
+          pkgs.lib.removePrefix "#!/usr/bin/env bash\n" (builtins.readFile ./providers/testvpn/provisioner)
+        );
+      environment.etc."vpnwrap-test/providers/testvpn/testvpn.conf".source =
+        ./providers/testvpn/testvpn.conf;
       environment.etc."vpnwrap/secrets/testvpn".text = "unused: testvpn needs no credential";
 
       environment.systemPackages = [

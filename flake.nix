@@ -46,7 +46,7 @@
       };
 
       # The sandbox test is live: its tunnel is the endpoint in
-      # nix/tests/providers/testvpn.conf, so the guest needs internet. A Nix
+      # nix/tests/providers/testvpn/testvpn.conf, so the guest needs internet. A Nix
       # build is sandboxed and QEMU's user-mode network has nothing to forward
       # to from inside one, so the test is not a check: it is an app that runs
       # the driver as a user process, after building it sandboxed.
@@ -101,19 +101,19 @@
               gnused
               jq
             ];
-            text = builtins.readFile ./libexec/vpnwrap/providers/pia;
+            text = builtins.readFile ./libexec/vpnwrap/providers/pia/provisioner;
           };
 
           # The shell tree, installed with its own layout so the CLI finds
           # common.sh and the provider script where it expects them.
           shell = pkgs.runCommand "vpnwrap-shell" { } ''
-            mkdir -p $out/libexec/vpnwrap/providers $out/libexec/vpnwrap/certs
+            mkdir -p $out/libexec/vpnwrap/providers/pia
             install -m 755 ${./bin/vpnwrap} $out/libexec/vpnwrap/vpnwrap
             install -m 755 ${./libexec/vpnwrap/namespace} $out/libexec/vpnwrap/namespace
             install -m 755 ${./libexec/vpnwrap/sandbox} $out/libexec/vpnwrap/sandbox
             install -m 644 ${./libexec/vpnwrap/common.sh} $out/libexec/vpnwrap/common.sh
-            install -m 644 ${./libexec/vpnwrap/certs/ca.rsa.4096.crt} $out/libexec/vpnwrap/certs/ca.rsa.4096.crt
-            install -m 755 ${piaProvider}/bin/pia $out/libexec/vpnwrap/providers/pia
+            install -m 644 ${./libexec/vpnwrap/providers/pia/ca.rsa.4096.crt} $out/libexec/vpnwrap/providers/pia/ca.rsa.4096.crt
+            install -m 755 ${piaProvider}/bin/pia $out/libexec/vpnwrap/providers/pia/provisioner
             patchShebangs $out
           '';
 
@@ -176,16 +176,18 @@
           fmt = cargoCheck "check-fmt" "cargo fmt --all --check";
           clippy = cargoCheck "check-clippy" "cargo clippy --workspace --all-targets -- -D warnings";
           shellcheck = pkgs.runCommand "check-shellcheck" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
-            find ${shellSrc} -type f -not -path '*/certs/*' -print0 |
+            find ${shellSrc} -type f ! -name '*.crt' -print0 |
               xargs -0 shellcheck -x -P ${shellSrc}/libexec/vpnwrap
-            shellcheck ${./nix/tests/providers/testvpn}
+            shellcheck ${./nix/tests/providers/testvpn/provisioner}
             touch $out
           '';
           # Production ships one provider. The test backend lives in
           # nix/tests/ and is never installed; this fails the day one lands in
           # libexec/ by accident.
           providers = pkgs.runCommand "check-providers" { } ''
-            test "$(ls ${self.packages.${system}.default}/libexec/vpnwrap/providers)" = pia
+            providers=${self.packages.${system}.default}/libexec/vpnwrap/providers
+            test "$(ls "$providers")" = pia
+            test -x "$providers/pia/provisioner"
             touch $out
           '';
           provisioner = import ./nix/tests/provisioner.nix {
