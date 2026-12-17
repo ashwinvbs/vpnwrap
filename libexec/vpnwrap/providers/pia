@@ -13,9 +13,10 @@
 # the journal's business, but its first line is repeated in the error the
 # caller sees, so it never carries a token or an addKey URL (design.md §5.3).
 #
-# Environment: systemd supplies CREDENTIALS_DIRECTORY and STATE_DIRECTORY. The
-# TB_* overrides exist for tests and for running outside systemd; they are not
-# a user-facing interface.
+# Environment: systemd supplies CREDENTIALS_DIRECTORY and STATE_DIRECTORY, and
+# they are the only source of the credential and the token cache. The TB_PIA_*
+# overrides exist so the tests can point at a stub API; they are not a
+# user-facing interface.
 
 set -uo pipefail
 umask 077
@@ -34,9 +35,9 @@ unknown() {
 
 libexec=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd) || exit 10
 
-secret_file=${TB_SECRET_FILE:-${CREDENTIALS_DIRECTORY:-}/pia}
-state_dir=${TB_STATE_DIR:-${STATE_DIRECTORY:-}}
-ca_file=${TB_CA_FILE:-$libexec/vpnwrap/certs/ca.rsa.4096.crt}
+secret_file=${CREDENTIALS_DIRECTORY:-}/pia
+state_dir=${STATE_DIRECTORY:-}
+ca_file=$libexec/vpnwrap/certs/ca.rsa.4096.crt
 api=${TB_PIA_API:-https://www.privateinternetaccess.com/api/client/v2}
 servers_url=${TB_PIA_SERVERS_URL:-https://serverlist.piaservers.net/vpninfo/servers/v6}
 addkey_base=${TB_PIA_ADDKEY_BASE:-}
@@ -45,7 +46,7 @@ addkey_base=${TB_PIA_ADDKEY_BASE:-}
 token_ttl=$((23 * 60 * 60))
 # A 429 parks the provider for a while: every identity spends the operator's
 # quota, and hammering a rate-limited endpoint is how accounts get flagged.
-cooldown_seconds=${TB_PIA_COOLDOWN:-900}
+cooldown_seconds=900
 
 work=$(mktemp -d "${TMPDIR:-/tmp}/vpnwrap-pia.XXXXXXXX") || exit 10
 trap 'rm -rf -- "$work"' EXIT
@@ -87,7 +88,10 @@ json() {
 # --- secret ------------------------------------------------------------------
 
 read_secret() {
-	[[ -n $state_dir ]] || definite "no state directory: STATE_DIRECTORY is unset"
+	[[ -n ${CREDENTIALS_DIRECTORY:-} ]] ||
+		definite "no credential directory: CREDENTIALS_DIRECTORY is unset (systemd provides it)"
+	[[ -n $state_dir ]] ||
+		definite "no state directory: STATE_DIRECTORY is unset (systemd provides it)"
 	[[ -r $secret_file ]] || definite "no credentials for pia at $secret_file"
 	mkdir -p -- "$state_dir" || definite "cannot create $state_dir"
 

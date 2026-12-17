@@ -171,13 +171,20 @@ Two entry points into one crate; the framing, the statuses and the exit-code
 mapping live in that crate's `wire` module and nowhere else:
 
 ``` sh
-vpn-identity-provisioner --provider pia \
-                         --providers-dir <libexec>/vpnwrap/providers \
-                         [--timeout 90]
+vpn-identity-provisioner --provider <path to the provider script> \
+                         [--socket <path>] [--timeout 90]
 
 vpn-identity-client      --socket /run/vpnwrap/provisioners/pia.sock \
                          [--key-file <path>] [--output <path>]
 ```
+
+The provisioner takes the **path** of the script to run, not a name and a
+directory: the socket, the credential, the state directory and the unit name are
+all systemd's `%i`, so the name is not the binary's business, and the layout
+belongs to whatever writes the unit (`providersDirectory` in §9). A script that
+cannot be run is refused at startup, so a misconfigured unit fails loudly
+instead of turning every request into a definite failure the caller reads as
+"try another provider".
 
 `vpn-identity-provisioner` is socket-activated: with `LISTEN_FDS` set it accepts
 on the inherited descriptor, and `--socket` is the fallback for running it
@@ -216,9 +223,9 @@ provisioner stays provider-agnostic:
 vpn-identity-provisioner
   ├─ accept; log the peer uid/gid
   ├─ read the public key
-  ├─ exec <providers-dir>/pia            # public key on stdin
-  │    env: CREDENTIALS_DIRECTORY, STATE_DIRECTORY (from systemd; TB_*
-  │         overrides exist for tests, not as an interface)
+  ├─ exec <the --provider script>        # public key on stdin
+  │    env: CREDENTIALS_DIRECTORY, STATE_DIRECTORY (from systemd; the
+  │         TB_PIA_* endpoint overrides exist for tests, not as an interface)
   ├─ stdout -> configuration body
   ├─ exit 0/10/11 -> status; stderr -> journal only
   └─ deadline -> unknown

@@ -37,12 +37,6 @@ die() {
 	exit 1
 }
 
-# The outer (kernel) uid of the caller: the first line of the map is
-# `0 <kuid> 1`. Only used for logging; the firewall does not depend on it.
-outer_uid() {
-	awk '$1 == 0 { print $2; exit }' /proc/self/uid_map 2>/dev/null
-}
-
 # fragment_value <file> <section> <key>: a wg-quick value, case-insensitively,
 # first match wins. Comments and whitespace are stripped.
 fragment_value() {

@@ -168,13 +168,21 @@ impl Sandbox {
             std::process::id(),
             unique()
         ));
-        std::fs::create_dir_all(&dir).expect("create the test directory");
-        std::fs::write(dir.join("secret"), "p1234567:correct-horse\n").expect("write the secret");
+        let credentials = dir.join("credentials");
+        std::fs::create_dir_all(&credentials).expect("create the credential directory");
+        std::fs::write(credentials.join("pia"), "p1234567:correct-horse\n")
+            .expect("write the secret");
         Self { dir }
     }
 
+    /// The credential directory, which the script reads as
+    /// `$CREDENTIALS_DIRECTORY/pia`: the shape systemd's LoadCredential gives it.
+    fn credentials(&self) -> PathBuf {
+        self.dir.join("credentials")
+    }
+
     fn secret(&self) -> PathBuf {
-        self.dir.join("secret")
+        self.credentials().join("pia")
     }
 
     fn state(&self) -> PathBuf {
@@ -185,23 +193,18 @@ impl Sandbox {
         self.state().join(name)
     }
 
-    /// Runs the script against `provider`, with the state directory and the
-    /// secret in this sandbox.
+    /// Runs the script against `provider`, with the credential directory and the
+    /// state directory systemd would give the unit.
     fn run(&self, provider: &Provider, key: &str) -> Outcome {
-        self.run_with(provider, key, &[])
-    }
-
-    fn run_with(&self, provider: &Provider, key: &str, extra: &[(&str, String)]) -> Outcome {
         let script = script();
         let mut command = Command::new("bash");
         command
             .arg(&script)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default())
-            .env("HOME", &self.dir)
             .env("TMPDIR", &self.dir)
-            .env("TB_SECRET_FILE", self.secret())
-            .env("TB_STATE_DIR", self.state())
+            .env("CREDENTIALS_DIRECTORY", self.credentials())
+            .env("STATE_DIRECTORY", self.state())
             .env("TB_PIA_API", format!("{}/api/client/v2", provider.address))
             .env(
                 "TB_PIA_SERVERS_URL",
@@ -211,10 +214,6 @@ impl Sandbox {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        for (name, value) in extra {
-            command.env(name, value);
-        }
-
         let mut child = command.spawn().expect("spawn the provider script");
         child
             .stdin

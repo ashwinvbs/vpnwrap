@@ -214,8 +214,6 @@
                 shellcheck
                 nixfmt
                 jq
-                libcap
-                passt
               ]);
           };
         }

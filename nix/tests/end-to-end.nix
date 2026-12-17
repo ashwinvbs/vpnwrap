@@ -121,7 +121,7 @@ pkgs.testers.nixosTest {
       systemd.services.vpnwrap-provisioner-stub = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
-          ExecStart = "${vpnwrap}/bin/vpn-identity-provisioner --provider stub --providers-dir /etc/vpnwrap-test/providers --socket /run/vpnwrap/provisioners/stub.sock";
+          ExecStart = "${vpnwrap}/bin/vpn-identity-provisioner --provider /etc/vpnwrap-test/providers/stub --socket /run/vpnwrap/provisioners/stub.sock";
           UMask = "0007";
           Group = "vpnwrap";
         };
@@ -129,7 +129,7 @@ pkgs.testers.nixosTest {
       systemd.services.vpnwrap-provisioner-broken = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
-          ExecStart = "${vpnwrap}/bin/vpn-identity-provisioner --provider broken --providers-dir /etc/vpnwrap-test/providers --socket /run/vpnwrap/provisioners/broken.sock";
+          ExecStart = "${vpnwrap}/bin/vpn-identity-provisioner --provider /etc/vpnwrap-test/providers/broken --socket /run/vpnwrap/provisioners/broken.sock";
           UMask = "0007";
           Group = "vpnwrap";
         };
@@ -137,7 +137,7 @@ pkgs.testers.nixosTest {
       systemd.services.vpnwrap-provisioner-unknown = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
-          ExecStart = "${vpnwrap}/bin/vpn-identity-provisioner --provider unknown --providers-dir /etc/vpnwrap-test/providers --socket /run/vpnwrap-test/unknown.sock";
+          ExecStart = "${vpnwrap}/bin/vpn-identity-provisioner --provider /etc/vpnwrap-test/providers/unknown --socket /run/vpnwrap-test/unknown.sock";
           RuntimeDirectory = "vpnwrap-test";
           UMask = "0007";
           Group = "vpnwrap";

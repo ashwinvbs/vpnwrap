@@ -5,15 +5,7 @@
 # round trip and the merge are all the CLI's, and the only thing the stand-in
 # provider does is answer.
 
-import re
-
 MARKER = "through-the-tunnel"
-
-
-def field(output, name):
-    match = re.search(r"^%s=(.*)$" % name, output, re.MULTILINE)
-    assert match, "no %s in the output:\n%s" % (name, output)
-    return match.group(1)
 
 
 client.start()

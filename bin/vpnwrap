@@ -19,7 +19,7 @@ fi
 # shellcheck source=common.sh
 . "$libexec/common.sh"
 
-socket_dir=${VPNWRAP_SOCKET_DIR:-/run/vpnwrap/provisioners}
+socket_dir=/run/vpnwrap/provisioners
 
 usage() {
 	cat <<'EOF'
@@ -55,27 +55,15 @@ while (($#)); do
 		config=$2
 		shift 2
 		;;
-	--config=*)
-		config=${1#*=}
-		shift
-		;;
 	--provider)
 		[[ $# -ge 2 ]] || die "--provider needs a name"
 		provider=$2
 		shift 2
 		;;
-	--provider=*)
-		provider=${1#*=}
-		shift
-		;;
 	--socket-dir)
 		[[ $# -ge 2 ]] || die "--socket-dir needs a directory"
 		socket_dir=$2
 		shift 2
-		;;
-	--socket-dir=*)
-		socket_dir=${1#*=}
-		shift
 		;;
 	--)
 		shift

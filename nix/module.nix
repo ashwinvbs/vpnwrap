@@ -116,7 +116,7 @@ in
       after = [ "network-online.target" ];
 
       serviceConfig = {
-        ExecStart = "${cfg.package}/bin/vpn-identity-provisioner --provider %i --providers-dir ${cfg.providersDirectory}";
+        ExecStart = "${cfg.package}/bin/vpn-identity-provisioner --provider ${cfg.providersDirectory}/%i";
 
         DynamicUser = true;
         # The token file survives restarts and reboots: one mint per token

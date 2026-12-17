@@ -46,9 +46,7 @@ fn start(dir: &Path, timeout_secs: u64) -> Provisioner {
     let socket = dir.join("identity.sock");
     let child = Command::new(env!("CARGO_BIN_EXE_vpn-identity-provisioner"))
         .arg("--provider")
-        .arg("stub")
-        .arg("--providers-dir")
-        .arg(dir)
+        .arg(dir.join("stub"))
         .arg("--socket")
         .arg(&socket)
         .arg("--timeout")

@@ -7,9 +7,10 @@
 //! (design.md §5.2).
 
 use std::io::{BufReader, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -19,8 +20,7 @@ use vpn_identity::wire::{self, Error, Status};
 const DEFAULT_TIMEOUT_SECS: u64 = 90;
 
 struct Arguments {
-    provider: String,
-    providers_dir: PathBuf,
+    provider: PathBuf,
     socket: Option<PathBuf>,
     timeout: Duration,
 }
@@ -38,6 +38,11 @@ fn run() -> i32 {
         }
     };
 
+    if let Err(message) = require_provider(&arguments.provider) {
+        eprintln!("vpn-identity-provisioner: {message}");
+        return wire::EXIT_USAGE;
+    }
+
     let listener = match listen(&arguments) {
         Ok(listener) => listener,
         Err(message) => {
@@ -48,7 +53,7 @@ fn run() -> i32 {
 
     eprintln!(
         "vpn-identity-provisioner: serving provider {} (timeout {}s)",
-        arguments.provider,
+        provider_name(&arguments.provider),
         arguments.timeout.as_secs()
     );
 
@@ -121,8 +126,8 @@ fn serve_one(stream: UnixStream, arguments: &Arguments) -> Result<(), Error> {
 /// journal's business only: it may contain a token-bearing URL and must never
 /// reach the client.
 fn run_provider(arguments: &Arguments, key: &str) -> Result<String, (Status, String)> {
-    let script = arguments.providers_dir.join(&arguments.provider);
-    let mut child = Command::new(&script)
+    let script = &arguments.provider;
+    let mut child = Command::new(script)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -180,6 +185,26 @@ fn run_provider(arguments: &Arguments, key: &str) -> Result<String, (Status, Str
     }
 }
 
+/// Refuse to serve a provider script that cannot be run: a unit with the wrong
+/// path should fail at start, not turn every request into a definite failure the
+/// caller reads as "try another provider".
+fn require_provider(script: &Path) -> Result<(), String> {
+    match std::fs::metadata(script) {
+        Ok(metadata) if metadata.is_file() && metadata.permissions().mode() & 0o111 != 0 => Ok(()),
+        Ok(_) => Err(format!("{} is not an executable file", script.display())),
+        Err(err) => Err(format!("cannot read {}: {err}", script.display())),
+    }
+}
+
+/// The provider's name for the journal: the script's file name, since the path
+/// is long and the unit already names the provider.
+fn provider_name(script: &Path) -> String {
+    script
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| script.display().to_string())
+}
+
 fn first_line(text: &str, fallback: &str) -> String {
     text.lines()
         .next()
@@ -218,7 +243,6 @@ fn peer_credentials(stream: &UnixStream) -> std::io::Result<(u32, u32, u32)> {
 
 fn parse_arguments() -> Result<Arguments, String> {
     let mut provider = None;
-    let mut providers_dir = None;
     let mut socket = None;
     let mut timeout = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
 
@@ -230,8 +254,7 @@ fn parse_arguments() -> Result<Arguments, String> {
                 .ok_or_else(|| format!("{argument} needs a value"))
         };
         match argument.as_str() {
-            "--provider" => provider = Some(value()?),
-            "--providers-dir" => providers_dir = Some(PathBuf::from(value()?)),
+            "--provider" => provider = Some(PathBuf::from(value()?)),
             "--socket" => socket = Some(PathBuf::from(value()?)),
             "--timeout" => {
                 let seconds: u64 = value()?
@@ -244,8 +267,7 @@ fn parse_arguments() -> Result<Arguments, String> {
     }
 
     Ok(Arguments {
-        provider: provider.ok_or("--provider is required")?,
-        providers_dir: providers_dir.ok_or("--providers-dir is required")?,
+        provider: provider.ok_or("--provider is required (the provider script's path)")?,
         socket,
         timeout,
     })

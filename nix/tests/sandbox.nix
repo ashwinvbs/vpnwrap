@@ -68,7 +68,6 @@ pkgs.testers.nixosTest {
         pkgs.curl
         pkgs.iproute2
         pkgs.procps
-        pkgs.wireguard-tools
       ];
 
       # The CLI runs unprivileged: a user namespace and a subordinate id range
