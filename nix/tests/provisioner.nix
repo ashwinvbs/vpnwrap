@@ -37,8 +37,10 @@ pkgs.testers.nixosTest {
         pkgs.writeShellScript "testvpn" (
           pkgs.lib.removePrefix "#!/usr/bin/env bash\n" (builtins.readFile ./providers/testvpn/provisioner)
         );
+      # This test's fragment, installed under the name the provider reads; in
+      # the repository it keeps the name of the test that owns it.
       environment.etc."vpnwrap-test/providers/testvpn/testvpn.conf".source =
-        ./providers/testvpn/testvpn.conf;
+        ./providers/testvpn/provisioner.conf;
 
       environment.systemPackages = [
         vpnwrap

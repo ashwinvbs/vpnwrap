@@ -46,7 +46,7 @@
       };
 
       # The sandbox test is live: its tunnel is the endpoint in
-      # nix/tests/providers/testvpn/testvpn.conf, so the guest needs internet. A Nix
+      # nix/tests/providers/testvpn/sandbox.conf (gitignored, provisioned by hand), so the guest needs internet. A Nix
       # build is sandboxed and QEMU's user-mode network has nothing to forward
       # to from inside one, so the test is not a check: it is an app that runs
       # the driver as a user process, after building it sandboxed.

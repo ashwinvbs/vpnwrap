@@ -4,7 +4,8 @@
 # It exists so the rest of the infrastructure can be tested against a real
 # WireGuard peer without a provider API: the answer is a static configuration
 # (testvpn.conf, in this directory), so the peer can be configured statically
-# and nothing has to register the caller's public key. The caller still
+# and nothing has to register the caller's public key. Each test installs its
+# own file under that name, keeping its own name in the repository. The caller still
 # generates a keypair and still sends the public key; the CLI takes a fragment
 # that already carries a private key as it is, and says so.
 #

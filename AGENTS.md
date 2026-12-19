@@ -112,10 +112,20 @@ Everything goes through Nix.
   network and no privileges.
 - `nix run .#apps.x86_64-linux.live-test` --- the live sandbox test. It is an
   app and not a check because its tunnel is the endpoint in
-  `nix/tests/providers/testvpn/testvpn.conf`: a sandboxed Nix build gives QEMU's
+  `nix/tests/providers/testvpn/sandbox.conf`: a sandboxed Nix build gives QEMU's
   user-mode network nothing to forward to, while `nix run` builds the driver
-  sandboxed and then executes it as a user, which does. Run it from a writable
-  directory; it says so before starting if the guest has no network.
+  sandboxed and then executes it as a user, which does. That configuration is
+  **provisioned by hand and never committed**: VPNBook generates it in the
+  browser and hands it over with a private key, so it cannot be fetched by a
+  script and must not be in the repository. Open
+  <https://www.vpnbook.com/freevpn/wireguard-vpn>, generate a configuration,
+  download the `.conf` and install it as
+  `nix/tests/providers/testvpn/sandbox.conf` (`0600`); the path is gitignored.
+  `provisioner.conf` beside it is the keyless fragment the provisioner test
+  uses. Each is installed in its guest as `testvpn.conf`, the name the provider
+  reads; only the repository names follow the tests.
+  Run the app from the repository root, where it looks for that file. It says
+  so before starting if the file or the guest's network is missing.
 
 ## Git
 

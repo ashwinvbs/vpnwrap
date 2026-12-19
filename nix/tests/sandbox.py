@@ -1,14 +1,19 @@
 # The sandbox VM test (design.md §6.2, §10).
 #
 # One machine. The CLI runs as an ordinary user against the module's socket and
-# the testvpn backend, whose answer is the static configuration in
-# nix/tests/providers/testvpn/testvpn.conf. There is no bespoke peer: the tunnel is
+# the testvpn backend, whose answer is the configuration this script reads from
+# the host and writes into the guest. There is no bespoke peer: the tunnel is
 # whatever that configuration names.
+#
+# The configuration is a real provider's, provisioned by hand and gitignored — it
+# carries a private key, so it is not part of the flake source either. The driver
+# reads it here and installs it in the guest.
 #
 # The payload is a probe that reports what it can see and do. The sandbox's own
 # verification is what proves the tunnel carries traffic before the payload
 # exists, so a payload that runs at all is a payload behind a working tunnel.
 
+import os
 import re
 
 PROBE = r"""#!/bin/sh
@@ -33,8 +38,38 @@ def field(output, name):
     return match.group(1)
 
 
+# The tunnel is a real provider's, and the configuration is provisioned by hand
+# because VPNBook hands it over with a private key — no key material belongs in
+# the repository, so sandbox.conf is gitignored (provisioner.conf next to it is
+# the keyless fragment the provisioner test uses). Read from the repository root
+# and installed in the guest as testvpn.conf, the name the provider reads.
+CONFIG_FILE = os.environ.get(
+    "VPNWRAP_TEST_CONFIG", "nix/tests/providers/testvpn/sandbox.conf"
+)
+assert os.path.exists(CONFIG_FILE), (
+    "no configuration at %s (run this from the repository root).\n"
+    "\n"
+    "Provision one by hand:\n"
+    "  1. open https://www.vpnbook.com/freevpn/wireguard-vpn in a browser —\n"
+    "     the page is captcha-gated, so a script cannot fetch a configuration;\n"
+    "  2. generate one and download the .conf file;\n"
+    "  3. install it as %s, mode 0600.\n"
+    "\n"
+    "That path is gitignored: the configuration carries VPNBook's private key."
+    % (CONFIG_FILE, CONFIG_FILE)
+)
+config = open(CONFIG_FILE).read()
+
 client.start()
 client.wait_for_unit("multi-user.target")
+
+# The provider reads its configuration from next to itself, in the guest.
+client.succeed(
+    "install -d -m 755 /etc/vpnwrap-test/providers/testvpn && "
+    "cat > /etc/vpnwrap-test/providers/testvpn/testvpn.conf <<'CONFIG'\n"
+    + config
+    + "CONFIG\n"
+)
 
 # This test is live: the tunnel is the one the fixture names, so the guest needs a
 # way out. Nix builds are sandboxed, and QEMU's user-mode network has nothing to

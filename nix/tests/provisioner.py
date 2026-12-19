@@ -86,7 +86,7 @@ assert code.strip() == "13", "an outsider got %r, not a transport failure" % cod
 # --- no secret reaches the journal -------------------------------------------
 
 journal = client.succeed("journalctl -u %s --no-pager" % UNIT)
-for secret in ("unused: testvpn needs no credential", "QJeLcxMnHp0gQrPf3b105I0NsxoAxHaPWrxPIfWmSF4="):
+for secret in ("unused: testvpn needs no credential", "192.0.2.1:51820"):
     assert secret not in journal, "%r reached the journal" % secret
 
 # The credential is a copy systemd made, not a path the unit reads: it lives in

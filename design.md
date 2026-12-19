@@ -595,12 +595,17 @@ the self-service case.
         exit status propagates, nothing is left behind after a `SIGKILL`ed
         supervisor, and a missing identity means the command never starts.
         It is the only live one: its tunnel is the endpoint in
-        `nix/tests/providers/testvpn/testvpn.conf`, so the guest needs internet. It is
-        an **app**, not a check — `nix run .#apps.x86_64-linux.live-test` —
+        `nix/tests/providers/testvpn/sandbox.conf`, a real provider's
+        configuration provisioned by hand and gitignored: VPNBook generates it
+        in the browser and hands it over with a private key, so it cannot be
+        fetched by a script and no key material belongs in the repository. The
+        test says how to obtain it when it is missing. It is an **app**, not a check —
+        `nix run .#apps.x86_64-linux.live-test`, from the repository root —
         because a sandboxed Nix build gives QEMU's user-mode network nothing to
         forward to (the handshake fails with `0 B received`), while `nix run`
         builds the driver sandboxed and then executes it as a user, which does.
-        It checks the guest's egress first and says so if there is none.
+        It checks the configuration and the guest's egress first, and says what
+        is missing.
     -   `provisioner`: the module — systemd owns the socket (0660, group
         `vpnwrap`), the service is inactive until the first connection, a group
         member gets the provider's answer byte for byte, an outsider gets a
@@ -774,7 +779,8 @@ vpnwrap/
     └── tests/
         ├── providers/
         │   ├── testvpn                # the test-only backend
-        │   └── testvpn.conf           # its static answer
+        │   ├── provisioner.conf       # the provisioner test's fragment (tracked)
+        │   └── sandbox.conf           # the sandbox test's configuration (gitignored)
         ├── sandbox.nix  sandbox.py    # the four invariants, teardown, fail-closed (live)
         └── provisioner.nix  provisioner.py
                                        # socket activation, the group gate, no secrets

@@ -1,9 +1,19 @@
 # vpnwrap --- the sandbox VM test
 #
 # One machine, no bespoke peer: the client runs the module with the testvpn
-# backend, whose answer is nix/tests/providers/testvpn/testvpn.conf, and the tunnel is
-# whatever that configuration names. The assertions are the four invariants,
-# teardown, and the fail-closed path (design.md §6.2, §10).
+# backend, whose answer is a configuration provisioned on the host — the driver
+# writes it into the guest as testvpn.conf — and the tunnel is whatever that
+# configuration names. The assertions are the four invariants, teardown, and the fail-closed
+# path (design.md §6.2, §10).
+#
+# The configuration is a real provider's, provisioned by hand and gitignored,
+# because VPNBook hands it over with a private key:
+#
+#   1. open https://www.vpnbook.com/freevpn/wireguard-vpn in a browser (the page
+#      is captcha-gated, so a script cannot fetch a configuration);
+#   2. generate one and download the .conf file;
+#   3. install it as nix/tests/providers/testvpn/sandbox.conf, mode 0600;
+#   4. nix run .#apps.x86_64-linux.live-test
 #
 # The test is live, so it needs the guest to have internet, which a sandboxed
 # Nix build does not give it. It is therefore an app, not a check:
@@ -44,8 +54,6 @@ pkgs.testers.nixosTest {
         pkgs.writeShellScript "testvpn" (
           pkgs.lib.removePrefix "#!/usr/bin/env bash\n" (builtins.readFile ./providers/testvpn/provisioner)
         );
-      environment.etc."vpnwrap-test/providers/testvpn/testvpn.conf".source =
-        ./providers/testvpn/testvpn.conf;
       environment.etc."vpnwrap/secrets/testvpn".text = "unused: testvpn needs no credential";
 
       environment.systemPackages = [
