@@ -16,5 +16,13 @@ pkgs.runCommand "vpnwrap-0.1.0" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
   mkdir -p $out/bin
   makeWrapper ${pkgs.bash}/bin/bash $out/bin/vpnwrap \
     --add-flags ${./bin/vpnwrap} \
-    --prefix PATH : ${pkgs.lib.makeBinPath (runtimeInputs ++ [ provisioner sandbox ])}
+    --prefix PATH : ${
+      pkgs.lib.makeBinPath (
+        runtimeInputs
+        ++ [
+          provisioner
+          sandbox
+        ]
+      )
+    }
 ''

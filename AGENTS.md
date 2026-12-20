@@ -40,8 +40,9 @@ record the amendment in `design.md` rather than in a comment.
   directory per provider.
 - `sandbox/` --- the sandbox side. `bin/vpnwrap-sandbox` is the client and
   command: `sandbox_run <configuration> <command...>`, with the configuration
-  on fd 3. `namespace` is the user-namespace holder, `sandbox` the child, and
-  `common.sh` the fragment parser and logging they share.
+  on fd 3. `namespace` is the user-namespace holder, `sandbox` the child,
+  `common.sh` the fragment parser and logging they share, and `rewrite.sh` the
+  fragment rewrite the child applies before wg-quick.
 - `vpnwrap/` --- the command. `bin/vpnwrap` parses argv, runs the provisioner's
   client, then `vpnwrap-sandbox` with the configuration on fd 3.
 
@@ -52,13 +53,13 @@ record the amendment in `design.md` rather than in a comment.
 | `design.md`, `reference/cli-lifecycle.md` | done |
 | `vpn-provisioner/crates/vpn-identity` | done (stage 1) |
 | `vpn-provisioner/libexec/vpnwrap/providers/pia/{provisioner,ca.rsa.4096.crt}` | done (stage 2) |
-| `sandbox/bin/vpnwrap-sandbox`, `sandbox/libexec/vpnwrap/{common.sh,namespace,sandbox}` | done (stage 3) |
+| `sandbox/bin/vpnwrap-sandbox`, `sandbox/libexec/vpnwrap/{common.sh,rewrite.sh,namespace,sandbox}` | done (stage 3) |
 | `vpn-provisioner/crates/vpn-identity/src/bin/client.rs` (identity acquisition) | done (stage 4) |
 | `vpnwrap/bin/vpnwrap` (the composition) | done (stage 4) |
 | `vpn-provisioner/module.nix` | done (stage 5) |
 | `sandbox/module.nix`, `vpnwrap/module.nix` | done |
-| `flake.nix` | done (packages, modules, fmt, clippy, shellcheck, VM tests) |
-| VM tests | `vpn-provisioner/tests/` and `sandbox/tests/`; the sandbox test is the live app |
+| `flake.nix` | done (packages, modules, fmt, clippy, shellcheck, PIA and rewrite checks, VM tests) |
+| Tests | the PIA stub-API and sandbox rewrite checks are hermetic; `vpn-provisioner/tests/` and `sandbox/tests/` hold the VM tests, and the sandbox test is the live app |
 
 ## Implementation order
 
@@ -130,16 +131,16 @@ Everything goes through Nix.
 - `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `cargo test --workspace` --- the wire format's unit tests, the keypair's
   known-answer vector from `wg`, and the provisioner and client round trip
-  against a stub provider script.
+  against a stub provider script, including the multi-provider fallback.
 - `shellcheck -x -P sandbox/libexec/vpnwrap <files>` --- `-x` follows the
-  sourced `common.sh`, `-P` finds it. The flake runs it over
+  sourced `common.sh`/`rewrite.sh`, `-P` finds them. The flake runs it over
   `vpn-provisioner/libexec`, `sandbox/{bin,libexec}` and `vpnwrap/bin`,
-  skipping the CA bundle.
+  skipping the CA bundle, and over the PIA and rewrite test scripts.
 - `nixfmt --check flake.nix vpn-provisioner/*.nix vpn-provisioner/tests/*.nix
   sandbox/*.nix sandbox/tests/*.nix vpnwrap/*.nix`.
 - `nix flake check` --- the gate: the identity and provider tests, `shellcheck`,
-  `nixfmt`, the `providers` check and the provisioner VM test. It needs no
-  network and no privileges.
+  `nixfmt`, the `providers` check, the PIA stub-API check, the sandbox rewrite
+  check and the provisioner VM test. It needs no network and no privileges.
 - `nix run .#apps.x86_64-linux.live-test` --- the live sandbox test. It is an
   app and not a check because its tunnel is the endpoint in
   `sandbox/tests/testvpn/sandbox.conf`: a sandboxed Nix build gives QEMU's

@@ -617,13 +617,17 @@ the self-service case.
 
 ## 10. Testing strategy
 
--   **Shell**: `shellcheck` over the three shell trees, plus the VM tests as the
-    behavioural gate. A shell script has no unit tests of its own; the
-    invariants and the failure paths are asserted in the VM, where they can
-    actually be exercised.
--   **Unit / hermetic**: the provider contract against an in-process HTTP stub
-    (token, server list, registration, 401, 429, malformed and refused
-    responses); the config renderer; the nft ruleset generator.
+-   **Shell**: `shellcheck` over the three shell trees, a unit check for the
+    fragment rewrite (`sandbox/tests/rewrite.sh`, no namespace), and the VM
+    tests as the behavioural gate. The rest of the shell has no unit tests of
+    its own; the invariants and the failure paths are asserted in the VM, where
+    they can actually be exercised.
+-   **Unit / hermetic**: the PIA provider against a stub API
+    (`vpn-provisioner/tests/pia.sh`): a stub `curl` on PATH answers the token,
+    server-list and addKey calls, so the script's own invocation is unchanged
+    and only the network is replaced. It covers the happy path, token-cache
+    reuse, a 401 that clears and retries once, a 429 cooldown, a refused key,
+    and the missing credential.
 -   **VM (`nixosTest`)**: two of them, each a NixOS guest and nothing
     privileged on the development host. One is live, one is hermetic.
     -   `sandbox`: the four invariants asserted from inside — `CapEff`/`CapBnd`
@@ -655,14 +659,12 @@ the self-service case.
 -   **`vpn-identity`**: a round-trip test that starts the provisioner against a
     stub provider script and drives it with the client — both ends in one test,
     because the format is private to the crate. It covers each status, the
-    deadline → `unknown` rule, socket activation, and the exit-code mapping.
--   **Provider scripts**: not unit-tested, deliberately. The stub-API harness
-    that drove `pia` through its classification cases is gone: it could only
-    reach the script through environment overrides, which meant the tests
-    exercised an invocation the deployed one never takes, and the script has no
-    overrides now. The cost is explicit — a change to `pia`'s classification or
-    its API calls is caught by the opt-in live check below or by review, not by
-    the gate — and it is the price of having one way to invoke a provider.
+    deadline → `unknown` rule, socket activation, the exit-code mapping, and
+    the multi-provider fallback.
+-   **Provider scripts**: the PIA script is covered by the stub-API check above.
+    It is the only production backend; a second provider brings its own script
+    and its own test, and the `providers` check keeps the test backend out of
+    the package.
 -   **Integration**: everything else — the CLI, the VM suite — uses
     `vpn-identity-client` only. Nothing outside the crate speaks the socket.
 -   **Live provider check**: opt-in, bounded, one mint and one registration,
@@ -819,6 +821,7 @@ vpnwrap/
 │   │       └── tests/roundtrip.rs     # provisioner + client against a stub script
 │   └── tests/
 │       ├── provisioner.nix  provisioner.py
+│       ├── pia.sh                     # the PIA script against a stub API
 │       └── providers/testvpn/{provisioner,provisioner.conf}
 ├── sandbox/                           # the sandbox side: run a command under a configuration
 │   ├── package.nix                    # client, holder, child, command
@@ -827,10 +830,12 @@ vpnwrap/
 │   │   └── vpnwrap-sandbox            # the command and the client: the configuration on fd 3
 │   ├── libexec/vpnwrap/
 │   │   ├── common.sh                  # fragment parser and logging
+│   │   ├── rewrite.sh                 # Table=off / DNS= rewrite before wg-quick
 │   │   ├── namespace                  # userns holder; forks the child and the uid-1 stack
 │   │   └── sandbox                    # child; configure, verify, setpriv, exec
 │   └── tests/
 │       ├── sandbox.nix  sandbox.py    # the four invariants, teardown, fail-closed (live)
+│       ├── rewrite.sh                 # the fragment rewrite, without a namespace
 │       └── testvpn/sandbox.conf       # the live configuration (gitignored)
 ├── vpnwrap/                           # the command
 │   ├── package.nix                    # the wrapper: puts the provisioner client and the sandbox command on PATH
@@ -865,6 +870,7 @@ Five rules that keep the shape honest:
 
 Checks that run in `nix flake check`: `shellcheck` over the three shell trees,
 the identity crate's unit and round-trip tests, the provisioner VM test,
-`nixfmt`, the `providers` check and module evaluation. The sandbox VM test is
+`nixfmt`, the `providers` check, the PIA stub-API check, the sandbox rewrite
+check and module evaluation. The sandbox VM test is
 the live one and is an app, not a check (see §10). `vpnwrap` has no tests of its
 own for now: it is the two clients and the wiring between them.

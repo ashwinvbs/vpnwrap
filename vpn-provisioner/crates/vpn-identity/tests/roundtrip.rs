@@ -20,7 +20,11 @@ fn temp_dir(name: &str) -> PathBuf {
 /// Writes `<dir>/stub`, a provider script whose stdin is the public key and
 /// whose body is `body`, with `$key` in scope.
 fn stub(dir: &Path, body: &str) {
-    let path = dir.join("stub");
+    stub_at(dir, "stub", body);
+}
+
+fn stub_at(dir: &Path, name: &str, body: &str) {
+    let path = dir.join(name);
     let mut file = std::fs::File::create(&path).expect("create the stub");
     writeln!(file, "#!/bin/sh").expect("write");
     writeln!(file, "key=$(cat)").expect("write");
@@ -42,10 +46,14 @@ impl Drop for Provisioner {
 }
 
 fn start(dir: &Path, timeout_secs: u64) -> Provisioner {
-    let socket = dir.join("identity.sock");
+    start_at(dir, "identity", "stub", timeout_secs)
+}
+
+fn start_at(dir: &Path, socket_name: &str, provider: &str, timeout_secs: u64) -> Provisioner {
+    let socket = dir.join(format!("{socket_name}.sock"));
     let child = Command::new(env!("CARGO_BIN_EXE_vpn-identity-provisioner"))
         .arg("--provider")
-        .arg(dir.join("stub"))
+        .arg(dir.join(provider))
         .arg("--socket")
         .arg(&socket)
         .arg("--timeout")
@@ -214,4 +222,39 @@ fn a_missing_socket_directory_is_an_error() {
     let (code, _, stderr) = client(&dir.join("absent"), &[]);
     assert_ne!(code, 0, "{stderr}");
     assert!(stderr.contains("no provisioner directory"), "{stderr}");
+}
+
+#[test]
+fn falls_back_to_another_provider() {
+    let dir = temp_dir("fallback");
+    let marker = dir.join("bad-was-tried");
+    stub_at(
+        &dir,
+        "bad",
+        &format!(
+            "printf tried > {}; echo refused >&2; exit 10",
+            marker.display()
+        ),
+    );
+    stub_at(
+        &dir,
+        "good",
+        "printf '[Interface]\\nAddress = 10.64.0.2/32\\n'",
+    );
+    let _bad = start_at(&dir, "bad", "bad", 5);
+    let _good = start_at(&dir, "good", "good", 5);
+
+    // The provider order is random: a run that picks the good one first never
+    // touches the bad one. Enough runs exercise both orders; the failing
+    // provider must be tried at least once, and every run must succeed.
+    let mut saw_refusal = false;
+    for _ in 0..50 {
+        let (code, stdout, stderr) = client(&dir, &[]);
+        assert_eq!(code, 0, "{stderr}");
+        assert!(stdout.contains("Address = 10.64.0.2/32"), "{stdout}");
+        if marker.exists() {
+            saw_refusal = true;
+        }
+    }
+    assert!(saw_refusal, "the failing provider was never tried");
 }

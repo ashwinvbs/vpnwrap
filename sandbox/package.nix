@@ -14,6 +14,7 @@ pkgs.runCommand "vpnwrap-sandbox" { nativeBuildInputs = [ pkgs.makeWrapper ]; } 
   install -m 755 ${./libexec/vpnwrap/namespace} $out/libexec/vpnwrap/namespace
   install -m 755 ${./libexec/vpnwrap/sandbox} $out/libexec/vpnwrap/sandbox
   install -m 644 ${./libexec/vpnwrap/common.sh} $out/libexec/vpnwrap/common.sh
+  install -m 644 ${./libexec/vpnwrap/rewrite.sh} $out/libexec/vpnwrap/rewrite.sh
   patchShebangs $out
   makeWrapper ${pkgs.bash}/bin/bash $out/bin/vpnwrap-sandbox \
     --add-flags $out/libexec/vpnwrap/vpnwrap-sandbox \

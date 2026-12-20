@@ -20,6 +20,8 @@ set -uo pipefail
 
 # shellcheck source=common.sh
 . "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/common.sh"
+# shellcheck source=rewrite.sh
+. "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")/rewrite.sh"
 
 run=${1:?the sandbox needs a runtime directory}
 shift
@@ -119,28 +121,9 @@ gateway=$(ip -4 route show default |
 ip -4 route add "$endpoint_address/32" via "$gateway" dev "$VPNWRAP_TAP" ||
 	die "cannot pin the endpoint to the underlay"
 
-# Routing and the resolver are the sandbox's business, not the fragment's.
-# wg-quick's default (`Table = auto`) installs policy routing and an fwmark of
-# its own, which would take the encapsulated packets out of the mark the
-# firewall trusts, and its `DNS=` writes the host's resolver through
-# resolvconf. Both lines are dropped; the fragment is rewritten in place so that
-# the interface keeps its name.
-awk '
-	/^[[:space:]]*\[/ {
-		section = tolower($0)
-		gsub(/[[:space:]]/, "", section)
-		print
-		if (section == "[interface]" && !added) { print "Table = off"; added = 1 }
-		next
-	}
-	section == "[interface]" {
-		line = tolower($0)
-		gsub(/[[:space:]]/, "", line)
-		if (line ~ /^(table|dns)=/) next
-	}
-	{ print }
-	END { exit !added }
-' "$run/$VPNWRAP_INTERFACE.conf" >"$run/route.conf" ||
+# The fragment is rewritten in place so the interface keeps its name: `Table =
+# off` is forced and `DNS=`/`Table=` are dropped (rewrite.sh).
+rewrite_config "$run/$VPNWRAP_INTERFACE.conf" "$run/route.conf" ||
 	die "the configuration has no [Interface] section"
 mv -- "$run/route.conf" "$run/$VPNWRAP_INTERFACE.conf" ||
 	die "cannot rewrite the configuration"

@@ -151,6 +151,7 @@
             find ${shellSrc} -type f ! -name '*.crt' -print0 |
               xargs -0 -r shellcheck -x -P ${shellSrc}/sandbox/libexec/vpnwrap
             shellcheck ${./vpn-provisioner/tests/providers/testvpn/provisioner}
+            shellcheck ${./vpn-provisioner/tests/pia.sh} ${./sandbox/tests/rewrite.sh}
             touch $out
           '';
           # Production ships one provider. The test backend lives in
@@ -167,6 +168,38 @@
             provisioner = self.packages.${system}.vpn-provisioner;
             testScript = builtins.readFile ./vpn-provisioner/tests/provisioner.py;
           };
+          # The PIA script against a stub API: the network is replaced, the
+          # deployed invocation is not.
+          pia =
+            pkgs.runCommand "check-pia"
+              {
+                nativeBuildInputs = with pkgs; [
+                  bash
+                  coreutils
+                  jq
+                  gnugrep
+                  gnused
+                ];
+              }
+              ''
+                bash ${./vpn-provisioner/tests/pia.sh} ${./vpn-provisioner/libexec/vpnwrap/providers/pia}
+                touch $out
+              '';
+          # The fragment rewrite alone, without a namespace.
+          sandbox-rewrite =
+            pkgs.runCommand "check-sandbox-rewrite"
+              {
+                nativeBuildInputs = with pkgs; [
+                  bash
+                  coreutils
+                  gawk
+                  diffutils
+                ];
+              }
+              ''
+                bash ${./sandbox/tests/rewrite.sh} ${./sandbox/libexec/vpnwrap/rewrite.sh}
+                touch $out
+              '';
         }
       );
 
