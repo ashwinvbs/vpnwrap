@@ -90,7 +90,7 @@ Two steps in that diagram are load-bearing and easy to get wrong:
 
 | Step | Operation | Enforces |
 | --- | --- | --- |
-| A1 | merge `PrivateKey` into the fragment → `vpnwrap0.conf`, mode `0600`, in a `0700` runtime dir | the key is never in argv or the environment |
+| A1 | merge `PrivateKey` into the fragment → `vpnwrap0.conf`, mode `0600`, in a `0700` runtime dir under `$XDG_RUNTIME_DIR` (a tmpfs) or `$TMPDIR` | the key is never in argv or the environment, and on a normal host never on a disk |
 | A2 | write `resolv.conf` with the provider's resolver | DNS goes through the tunnel |
 | A3 | write `nsswitch.conf` with `hosts: files dns` | the host's `mymachines`/`myhostname` cannot answer, and cannot end the lookup |
 | A4 | check the host prerequisites: a subordinate id range, and `newuidmap`/`newgidmap` on `PATH` | a clear failure instead of a `unshare` error |

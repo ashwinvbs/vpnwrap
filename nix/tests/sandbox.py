@@ -16,6 +16,10 @@
 import os
 import re
 
+# Leftovers can be in either base, depending on whether the run had an
+# XDG_RUNTIME_DIR.
+LEFTOVERS = "ls -d /tmp/vpnwrap.* /run/user/*/vpnwrap.* 2>/dev/null"
+
 PROBE = r"""#!/bin/sh
 set -u
 echo "uid=$(id -u)"
@@ -153,10 +157,25 @@ out = client.succeed(
 assert out.strip().splitlines()[-1] != "0", out
 assert "no provisioner named nosuch" in out, out
 
+# --- the runtime directory prefers the user's tmpfs --------------------------
+
+# The merged configuration carries the private key, so it goes to
+# $XDG_RUNTIME_DIR when the caller has one, and only falls back to $TMPDIR.
+client.succeed("install -d -o tester -m 700 /run/user/1000")
+client.succeed(
+    "(runuser -u tester -- env XDG_RUNTIME_DIR=/run/user/1000 "
+    "vpnwrap -- sleep 6 >/dev/null 2>&1 &)"
+)
+client.sleep(3)
+in_tmpfs = client.succeed("ls -d /run/user/1000/vpnwrap.* 2>/dev/null || true").strip()
+assert in_tmpfs, "the runtime directory was not created under XDG_RUNTIME_DIR"
+client.fail("ls -d /tmp/vpnwrap.* 2>/dev/null")
+client.wait_until_succeeds("! ls -d /run/user/1000/vpnwrap.* 2>/dev/null", timeout=60)
+
 # --- teardown ----------------------------------------------------------------
 
 client.fail("pgrep -x slirp4netns")
-client.fail("ls -d /tmp/vpnwrap.*")
+client.fail(LEFTOVERS)
 client.fail("pgrep -f '[l]ibexec/vpnwrap/vpnwrap'")
 
 # The command's exit status is the CLI's.
@@ -193,11 +212,11 @@ client.wait_until_succeeds("! pgrep -f '[v]pnwrap/namespace'", timeout=60)
 
 # The stale directory is still there (nothing could remove it), and the next
 # invocation sweeps it.
-stale = client.succeed("ls -d /tmp/vpnwrap.*").strip()
+stale = client.succeed(LEFTOVERS + " || true").strip()
 assert stale, "the killed supervisor left no runtime directory to sweep"
 client.succeed("runuser -u tester -- vpnwrap -- true")
 client.fail("test -e %s" % stale)
-client.fail("ls -d /tmp/vpnwrap.*")
+client.fail(LEFTOVERS)
 
 # --- fail closed -------------------------------------------------------------
 
@@ -210,4 +229,4 @@ client.fail("runuser -u tester -- vpnwrap -- touch /tmp/payload-ran")
 client.fail("test -e /tmp/payload-ran")
 client.succeed("cp /run/testvpn.conf /etc/vpnwrap-test/providers/testvpn/testvpn.conf")
 client.fail("pgrep -x slirp4netns")
-client.fail("ls -d /tmp/vpnwrap.*")
+client.fail(LEFTOVERS)

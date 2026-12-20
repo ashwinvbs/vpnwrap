@@ -488,7 +488,9 @@ interfaces — but they are visible.
     stores, or writes private key material; there is no keys directory, no
     purge, no handoff.
 -   The private key never appears in argv, the environment, logs or error text.
--   The key dies with the CLI process or its runtime directory.
+-   The runtime directory that holds it prefers the caller's own tmpfs
+    (`$XDG_RUNTIME_DIR`) over the system temp directory, so on a normal host it
+    never reaches a disk. The key dies with the CLI process or that directory.
 
 ## 8. Security model
 

@@ -186,17 +186,41 @@ fetch_configuration() {
 # holds a 0600 file with the private key — stays until something removes it.
 # The directory is named after the supervisor's pid, so the next invocation can
 # tell a stale one from a live one without any state of its own.
-sweep_stale_directories() {
-	local dir pid
-	for dir in "${TMPDIR:-/tmp}"/vpnwrap.*; do
-		[[ -d $dir && -O $dir ]] || continue
-		pid=${dir##*/vpnwrap.}
-		pid=${pid%%.*}
-		[[ $pid =~ ^[0-9]+$ ]] || continue
-		[[ $pid == "$$" ]] && continue
-		kill -0 "$pid" 2>/dev/null && continue
-		rm -rf -- "$dir"
+# Where a runtime directory may live. The caller's own tmpfs comes first: the
+# merged configuration in it carries the private key, so it should not reach a
+# disk when the host offers somewhere better than /tmp.
+runtime_bases() {
+	local base
+	for base in "${XDG_RUNTIME_DIR:-}" "${TMPDIR:-/tmp}"; do
+		[[ -n $base ]] && printf '%s\n' "$base"
 	done
+}
+
+runtime_base() {
+	local base
+	while IFS= read -r base; do
+		if [[ -d $base && -w $base ]]; then
+			printf '%s' "$base"
+			return 0
+		fi
+	done < <(runtime_bases)
+	return 1
+}
+
+sweep_stale_directories() {
+	local base dir pid
+	while IFS= read -r base; do
+		[[ -d $base ]] || continue
+		for dir in "$base"/vpnwrap.*; do
+			[[ -d $dir && -O $dir ]] || continue
+			pid=${dir##*/vpnwrap.}
+			pid=${pid%%.*}
+			[[ $pid =~ ^[0-9]+$ ]] || continue
+			[[ $pid == "$$" ]] && continue
+			kill -0 "$pid" 2>/dev/null && continue
+			rm -rf -- "$dir"
+		done
+	done < <(runtime_bases)
 }
 
 run=
@@ -218,7 +242,8 @@ trap 'kill -TERM "$holder" 2>/dev/null' INT TERM HUP
 require_subordinate_ids
 
 sweep_stale_directories
-run=$(mktemp -d "${TMPDIR:-/tmp}/vpnwrap.$$.XXXXXXXX") || die "cannot create a runtime directory"
+base=$(runtime_base) || die "no writable runtime directory: set XDG_RUNTIME_DIR or TMPDIR"
+run=$(mktemp -d "$base/vpnwrap.$$.XXXXXXXX") || die "cannot create a runtime directory"
 
 generate_keypair
 fetch_configuration "$run/fragment"
