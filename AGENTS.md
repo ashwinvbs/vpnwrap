@@ -17,9 +17,14 @@ sandbox's own user namespace.
 - `reference/cli-lifecycle.md` --- the CLI sequence, the failure paths and the
   nft ruleset. A companion to `design.md`, not a per-component split; there are
   no `crates/*/design.md` documents in this project.
-- `nix/module.nix` --- the NixOS module: the template socket/service pair, one
-  instance per provider, the group and the credentials. `nix/tests/` holds the
-  two VM tests: the provisioner (hermetic) and the sandbox (live).
+- `vpn-provisioner/module.nix` --- the provider services: the template socket/
+  service pair, one instance per provider, the group and the credentials.
+  `vpn-provisioner/tests/` holds the hermetic provisioner VM test.
+- `sandbox/module.nix` --- installs the sandbox on its own. `sandbox/tests/`
+  holds the live sandbox VM test, whose only input is a configuration.
+- `vpnwrap/module.nix` --- the composition: it imports both modules and turns
+  them on. The command has no tests of its own; it is the two clients and the
+  wiring between them.
 
 When the design and the code disagree, the design wins until it is amended;
 record the amendment in `design.md` rather than in a comment.
@@ -28,40 +33,51 @@ record the amendment in `design.md` rather than in a comment.
 
 `design.md` §14 has the tree. The short version:
 
-- `bin/vpnwrap`, `libexec/vpnwrap/{common.sh,namespace,sandbox,providers/*}` ---
-  shell. `namespace` is the user-namespace holder, `sandbox` the child, and
-  `common.sh` what they share.
-- `crates/vpn-identity/` --- the only compiled component: `vpn-identity-provisioner`,
-  `vpn-identity-client`, and the `wire` module that owns the framing.
-- `nix/` --- module and VM tests.
+- `vpn-provisioner/` --- the identity side. `crates/vpn-identity/` holds the
+  provisioner and `vpn-identity-client`, which generates the keypair, chooses a
+  provisioner, retries on a definite or transport failure, merges the private
+  key and prints the configuration. `libexec/vpnwrap/providers/*` is one
+  directory per provider.
+- `sandbox/` --- the sandbox side. `bin/vpnwrap-sandbox` is the client and
+  command: `sandbox_run <configuration> <command...>`, with the configuration
+  on fd 3. `namespace` is the user-namespace holder, `sandbox` the child, and
+  `common.sh` the fragment parser and logging they share.
+- `vpnwrap/` --- the command. `bin/vpnwrap` parses argv, runs the provisioner's
+  client, then `vpnwrap-sandbox` with the configuration on fd 3.
 
 ## Status
 
 | Area | State |
 | --- | --- |
 | `design.md`, `reference/cli-lifecycle.md` | done |
-| `nix/module.nix` | done (stage 5) |
-| `crates/vpn-identity` | done (stage 1) |
-| `libexec/vpnwrap/providers/pia/{provisioner,ca.rsa.4096.crt}` | done (stage 2) |
-| `libexec/vpnwrap/{common.sh,namespace,sandbox}`, `bin/vpnwrap` (supervisor) | done (stage 3) |
-| `bin/vpnwrap` (identity path) | done (stage 4) |
-| `flake.nix` | done for stages 1-6 (packages, module, fmt, clippy, shellcheck, VM tests) |
-| VM tests | `nix/tests/{sandbox,provisioner}.{nix,py}` done; the sandbox test is the live app |
+| `vpn-provisioner/crates/vpn-identity` | done (stage 1) |
+| `vpn-provisioner/libexec/vpnwrap/providers/pia/{provisioner,ca.rsa.4096.crt}` | done (stage 2) |
+| `sandbox/bin/vpnwrap-sandbox`, `sandbox/libexec/vpnwrap/{common.sh,namespace,sandbox}` | done (stage 3) |
+| `vpn-provisioner/crates/vpn-identity/src/bin/client.rs` (identity acquisition) | done (stage 4) |
+| `vpnwrap/bin/vpnwrap` (the composition) | done (stage 4) |
+| `vpn-provisioner/module.nix` | done (stage 5) |
+| `sandbox/module.nix`, `vpnwrap/module.nix` | done |
+| `flake.nix` | done (packages, modules, fmt, clippy, shellcheck, VM tests) |
+| VM tests | `vpn-provisioner/tests/` and `sandbox/tests/`; the sandbox test is the live app |
 
 ## Implementation order
 
 Follow `design.md` §11, one patch per stage:
 
-1. Identity crate: `crates/vpn-identity` (`wire`, provisioner, client), socket
-   activation, exit codes; flake with the identity checks.
+1. Identity crate: `vpn-provisioner/crates/vpn-identity` (`wire`,
+   provisioner, client), socket activation, exit codes; flake with the identity
+   checks.
 2. PIA provider script: secret, token file, server list, `addKey`, the
    classification rules; hermetic tests against a stub provider API.
-3. Sandbox scripts: the child and the supervisor, the four invariants, the VM
-   test that asserts them.
-4. CLI wiring: argv, keypair, provider discovery and fallback, config merge,
-   sandbox invocation; end to end in the VM.
-5. NixOS module and flake: template socket + service, per-provider
-   instantiations, credentials, the VM test in `nix flake check`.
+3. Sandbox scripts: the child, the holder and the sourced client, the four
+   invariants, the VM test that asserts them.
+4. Client wiring: the client's acquisition mode and `sandbox_run`, then `vpnwrap`
+   sourcing both; end to end in the sandbox VM. No tests for `vpnwrap` itself
+   for now.
+5. Modules and flake: `vpn-provisioner/module.nix` (template socket + service,
+   per-provider instantiations, credentials), `sandbox/module.nix`,
+   `vpnwrap/module.nix` importing both; the provisioner VM test in
+   `nix flake check`, the sandbox VM test as an app.
 6. Hardening: `PDEATHSIG` and the stale-directory sweep (done); still deferred
    are the privileged helper, a second provider and qemu tap support.
 
@@ -73,6 +89,16 @@ product. Do not defer them, and do not replace their tests with fakes.
 
 - **Fail closed.** Every step before the command either succeeds or tears the
   namespace down. The command never starts on a partially configured sandbox.
+  The configuration is validated in one place before any namespace work:
+  private key, address, peer public key, endpoint, allowed IPs and resolver.
+- **The boundary is the configuration.** The provisioner client returns a
+  wg-quick configuration; the sandbox client takes one and a command. Nothing
+  else passes between them: the provisioner client never creates a namespace,
+  and the sandbox client never talks to a provisioner. If a change needs the
+  two to agree on anything else, the boundary is in the wrong place.
+- **`vpnwrap-sandbox` sources the sandbox client, so its shell namespace is
+  shared.** Prefix its helpers (`sandbox_*`, `VPNWRAP_*`). `vpnwrap` runs both
+  clients as processes: the first's result reaches the second on fd 3.
 - **The four invariants** (`design.md` §6.2) are the product: no capabilities in
   the payload, the tap admitting only the tunnel's marked packets, the userspace
   stack at a different uid, verification before `exec`. Keep them explicit in
@@ -84,11 +110,12 @@ product. Do not defer them, and do not replace their tests with fakes.
   provider; the caller holds one key.
 - **Provider scripts never print a token or an `addKey` URL.** Their stderr goes
   to the journal, never to the client.
-- **The wire format lives only in `crates/vpn-identity/src/wire.rs`.** Scripts use
-  the binaries as processes: stdin, stdout, exit code.
+- **The wire format lives only in `vpn-provisioner/crates/vpn-identity/src/wire.rs`.**
+  Scripts use the binaries as processes: stdin, stdout, exit code.
 - **Do not add a provider that returns a private key** without revisiting
-  `design.md` §5.4. `nix/tests/providers/testvpn/` is the one exception: it is
-  test-only, never installed by the package, and a check asserts that.
+  `design.md` §5.4. `vpn-provisioner/tests/providers/testvpn/` is the one
+  exception: it is test-only, never installed by the package, and a check
+  asserts that.
 - **Do not reintroduce a broker**, an identity pool, or a privileged daemon
   without revisiting `design.md` §8.3.
 - Privileged and network behaviour is tested in a VM, never on a development
@@ -101,29 +128,34 @@ Everything goes through Nix.
 - `nix develop` --- cargo, rustc, clippy, rustfmt, shellcheck, nixfmt, curl, jq,
   `iproute2`, `wireguard-tools`, `nftables`, `slirp4netns`/`passt`.
 - `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`,
-  `cargo test --workspace` --- the wire format's unit tests and the provisioner
-  and client round trip against a stub provider script.
-- `shellcheck -x -P libexec/vpnwrap <files>` --- `-x` follows the sourced
-  `common.sh`, `-P` finds it. The flake runs it over `bin/` and `libexec/`,
+  `cargo test --workspace` --- the wire format's unit tests, the keypair's
+  known-answer vector from `wg`, and the provisioner and client round trip
+  against a stub provider script.
+- `shellcheck -x -P sandbox/libexec/vpnwrap <files>` --- `-x` follows the
+  sourced `common.sh`, `-P` finds it. The flake runs it over
+  `vpn-provisioner/libexec`, `sandbox/{bin,libexec}` and `vpnwrap/bin`,
   skipping the CA bundle.
-- `nixfmt --check flake.nix nix/*.nix nix/tests/*.nix`.
+- `nixfmt --check flake.nix vpn-provisioner/*.nix vpn-provisioner/tests/*.nix
+  sandbox/*.nix sandbox/tests/*.nix vpnwrap/*.nix`.
 - `nix flake check` --- the gate: the identity and provider tests, `shellcheck`,
   `nixfmt`, the `providers` check and the provisioner VM test. It needs no
   network and no privileges.
 - `nix run .#apps.x86_64-linux.live-test` --- the live sandbox test. It is an
   app and not a check because its tunnel is the endpoint in
-  `nix/tests/providers/testvpn/sandbox.conf`: a sandboxed Nix build gives QEMU's
+  `sandbox/tests/testvpn/sandbox.conf`: a sandboxed Nix build gives QEMU's
   user-mode network nothing to forward to, while `nix run` builds the driver
   sandboxed and then executes it as a user, which does. That configuration is
   **provisioned by hand and never committed**: VPNBook generates it in the
   browser and hands it over with a private key, so it cannot be fetched by a
   script and must not be in the repository. Open
   <https://www.vpnbook.com/freevpn/wireguard-vpn>, generate a configuration,
-  download the `.conf` and install it as
-  `nix/tests/providers/testvpn/sandbox.conf` (`0600`); the path is gitignored.
-  `provisioner.conf` beside it is the keyless fragment the provisioner test
-  uses. Each is installed in its guest as `testvpn.conf`, the name the provider
-  reads; only the repository names follow the tests.
+  download the `.conf` and install it as `sandbox/tests/testvpn/sandbox.conf`
+  (`0600`); the path is gitignored. It is the sandbox's only input: the test
+  installs it in the guest and hands it to `vpnwrap-sandbox` on fd 3 with a
+  command.
+  The provisioner test's keyless fragment is
+  `vpn-provisioner/tests/providers/testvpn/provisioner.conf`, installed in its
+  guest as `testvpn.conf`, the name the provider reads.
   Run the app from the repository root, where it looks for that file. It says
   so before starting if the file or the guest's network is missing.
 

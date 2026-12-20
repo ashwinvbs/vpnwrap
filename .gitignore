@@ -1,4 +1,4 @@
 /target
 /result
 __pycache__/
-nix/tests/providers/testvpn/sandbox.conf
+sandbox/tests/testvpn/sandbox.conf

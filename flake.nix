@@ -12,8 +12,8 @@
       ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
 
-      # Everything that can change the identity crate's build or its tests.
-      # Doc edits must not rebuild it; the provider script is a test input.
+      # Everything that can change the provisioner crate's build or its tests.
+      # Doc edits must not rebuild it.
       rustSrc = nixpkgs.lib.cleanSourceWith {
         src = ./.;
         filter =
@@ -25,11 +25,13 @@
           rel == root
           || rel == "Cargo.toml"
           || rel == "Cargo.lock"
-          || rel == "crates"
-          || nixpkgs.lib.hasPrefix "crates/" rel;
+          || rel == "vpn-provisioner"
+          || rel == "vpn-provisioner/crates"
+          || nixpkgs.lib.hasPrefix "vpn-provisioner/crates/" rel;
       };
 
-      # The shell tree: the product, and the only thing shellcheck needs.
+      # The shell trees: the installed scripts, and the only thing shellcheck
+      # needs. Each project keeps its own root.
       shellSrc = nixpkgs.lib.cleanSourceWith {
         src = ./.;
         filter =
@@ -39,31 +41,22 @@
             rel = nixpkgs.lib.removePrefix (root + "/") (toString path);
           in
           rel == root
-          || rel == "bin"
-          || nixpkgs.lib.hasPrefix "bin/" rel
-          || rel == "libexec"
-          || nixpkgs.lib.hasPrefix "libexec/" rel;
+          || rel == "vpn-provisioner"
+          || rel == "vpn-provisioner/libexec"
+          || nixpkgs.lib.hasPrefix "vpn-provisioner/libexec/" rel
+          || rel == "sandbox"
+          || rel == "sandbox/bin"
+          || nixpkgs.lib.hasPrefix "sandbox/bin/" rel
+          || rel == "sandbox/libexec"
+          || nixpkgs.lib.hasPrefix "sandbox/libexec/" rel
+          || rel == "vpnwrap"
+          || rel == "vpnwrap/bin"
+          || nixpkgs.lib.hasPrefix "vpnwrap/bin/" rel;
       };
 
-      # The sandbox test is live: its tunnel is the endpoint in
-      # nix/tests/providers/testvpn/sandbox.conf (gitignored, provisioned by hand), so the guest needs internet. A Nix
-      # build is sandboxed and QEMU's user-mode network has nothing to forward
-      # to from inside one, so the test is not a check: it is an app that runs
-      # the driver as a user process, after building it sandboxed.
-      sandboxTest =
-        system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-        in
-        import ./nix/tests/sandbox.nix {
-          inherit pkgs;
-          vpnwrap = self.packages.${system}.default;
-          testScript = builtins.readFile ./nix/tests/sandbox.py;
-        };
-
-      # The tools the shell tree runs. The CLI's wrapper puts them on PATH and
-      # the scripts it starts inherit it, so a unit needs no PATH of its own.
-      runtimeInputs =
+      # The tools the sandbox's sourced client runs, and so the tools the
+      # vpnwrap wrapper must put on PATH.
+      sandboxRuntimeInputs =
         pkgs: with pkgs; [
           bash
           coreutils
@@ -79,6 +72,23 @@
           util-linux
           wireguard-tools
         ];
+
+      # The sandbox test is live: its tunnel is the endpoint in
+      # sandbox/tests/testvpn/sandbox.conf (gitignored, provisioned by hand), so
+      # the guest needs internet. A Nix build is sandboxed and QEMU's user-mode
+      # network has nothing to forward to from inside one, so the test is not a
+      # check: it is an app that runs the sandbox as a user process, after
+      # building it sandboxed.
+      sandboxTest =
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        import ./sandbox/tests/sandbox.nix {
+          inherit pkgs;
+          sandbox = self.packages.${system}.sandbox;
+          testScript = builtins.readFile ./sandbox/tests/sandbox.py;
+        };
     in
     {
       packages = forAllSystems (
@@ -86,67 +96,29 @@
         let
           pkgs = import nixpkgs { inherit system; };
 
-          # A provider script is a process the provisioner runs: its own
-          # closure, so the provisioner's environment is not its business.
-          piaProvider = pkgs.writeShellApplication {
-            name = "pia";
-            bashOptions = [
-              "nounset"
-              "pipefail"
-            ];
-            runtimeInputs = with pkgs; [
-              coreutils
-              curl
-              gnugrep
-              gnused
-              jq
-            ];
-            text = builtins.readFile ./libexec/vpnwrap/providers/pia/provisioner;
+          provisioner = import ./vpn-provisioner/package.nix {
+            inherit pkgs rustSrc;
           };
-
-          # The shell tree, installed with its own layout so the CLI finds
-          # common.sh and the provider script where it expects them.
-          shell = pkgs.runCommand "vpnwrap-shell" { } ''
-            mkdir -p $out/libexec/vpnwrap/providers/pia
-            install -m 755 ${./bin/vpnwrap} $out/libexec/vpnwrap/vpnwrap
-            install -m 755 ${./libexec/vpnwrap/namespace} $out/libexec/vpnwrap/namespace
-            install -m 755 ${./libexec/vpnwrap/sandbox} $out/libexec/vpnwrap/sandbox
-            install -m 644 ${./libexec/vpnwrap/common.sh} $out/libexec/vpnwrap/common.sh
-            install -m 644 ${./libexec/vpnwrap/providers/pia/ca.rsa.4096.crt} $out/libexec/vpnwrap/providers/pia/ca.rsa.4096.crt
-            install -m 755 ${piaProvider}/bin/pia $out/libexec/vpnwrap/providers/pia/provisioner
-            patchShebangs $out
-          '';
-
-          identity = pkgs.rustPlatform.buildRustPackage {
-            pname = "vpn-identity";
-            version = "0.1.0";
-            src = rustSrc;
-            cargoLock.lockFile = ./Cargo.lock;
-            cargoBuildFlags = [
-              "--package"
-              "vpn-identity"
-            ];
-            installPhase = ''
-              runHook preInstall
-              mkdir -p $out/bin
-              for bin in vpn-identity-provisioner vpn-identity-client; do
-                install -Dm755 target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/$bin $out/bin/$bin
-              done
-              runHook postInstall
-            '';
+          sandbox = import ./sandbox/package.nix {
+            inherit pkgs;
+            runtimeInputs = sandboxRuntimeInputs pkgs;
+          };
+          vpnwrap = import ./vpnwrap/package.nix {
+            inherit
+              pkgs
+              provisioner
+              sandbox
+              ;
+            # The sandbox command carries its own tools; the CLI needs setpriv.
+            runtimeInputs = [ pkgs.util-linux ];
           };
         in
         {
-          default = pkgs.runCommand "vpnwrap-0.1.0" { nativeBuildInputs = [ pkgs.makeWrapper ]; } ''
-            mkdir -p $out/bin
-            makeWrapper ${pkgs.bash}/bin/bash $out/bin/vpnwrap \
-              --add-flags ${shell}/libexec/vpnwrap/vpnwrap \
-              --prefix PATH : $out/bin \
-              --prefix PATH : ${pkgs.lib.makeBinPath (runtimeInputs pkgs)}
-            ln -s ${identity}/bin/vpn-identity-provisioner $out/bin/vpn-identity-provisioner
-            ln -s ${identity}/bin/vpn-identity-client $out/bin/vpn-identity-client
-            cp -r ${shell}/libexec $out/libexec
-          '';
+          # The command; it depends on the two packages below.
+          default = vpnwrap;
+          vpnwrap = vpnwrap;
+          vpn-provisioner = provisioner;
+          sandbox = sandbox;
         }
       );
 
@@ -177,23 +149,23 @@
           clippy = cargoCheck "check-clippy" "cargo clippy --workspace --all-targets -- -D warnings";
           shellcheck = pkgs.runCommand "check-shellcheck" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
             find ${shellSrc} -type f ! -name '*.crt' -print0 |
-              xargs -0 shellcheck -x -P ${shellSrc}/libexec/vpnwrap
-            shellcheck ${./nix/tests/providers/testvpn/provisioner}
+              xargs -0 -r shellcheck -x -P ${shellSrc}/sandbox/libexec/vpnwrap
+            shellcheck ${./vpn-provisioner/tests/providers/testvpn/provisioner}
             touch $out
           '';
           # Production ships one provider. The test backend lives in
-          # nix/tests/ and is never installed; this fails the day one lands in
-          # libexec/ by accident.
+          # vpn-provisioner/tests/ and is never installed; this fails the day
+          # one lands in libexec/ by accident.
           providers = pkgs.runCommand "check-providers" { } ''
-            providers=${self.packages.${system}.default}/libexec/vpnwrap/providers
+            providers=${self.packages.${system}.vpn-provisioner}/libexec/vpnwrap/providers
             test "$(ls "$providers")" = pia
             test -x "$providers/pia/provisioner"
             touch $out
           '';
-          provisioner = import ./nix/tests/provisioner.nix {
+          provisioner = import ./vpn-provisioner/tests/provisioner.nix {
             inherit pkgs;
-            vpnwrap = self.packages.${system}.default;
-            testScript = builtins.readFile ./nix/tests/provisioner.py;
+            provisioner = self.packages.${system}.vpn-provisioner;
+            testScript = builtins.readFile ./vpn-provisioner/tests/provisioner.py;
           };
         }
       );
@@ -207,12 +179,41 @@
         };
       });
 
-      nixosModules.default =
-        { pkgs, lib, ... }:
-        {
-          imports = [ ./nix/module.nix ];
-          services.vpnwrap.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.default;
-        };
+      nixosModules = {
+        # The composition. It imports the two modules below and turns both on.
+        default =
+          { pkgs, lib, ... }:
+          {
+            imports = [ ./vpnwrap/module.nix ];
+            services.vpnwrap.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.vpnwrap;
+            services.vpnwrap.provisioner.package =
+              lib.mkDefault
+                self.packages.${pkgs.stdenv.hostPlatform.system}.vpn-provisioner;
+            services.vpnwrap.sandbox.package =
+              lib.mkDefault
+                self.packages.${pkgs.stdenv.hostPlatform.system}.sandbox;
+          };
+
+        # The provisioner on its own: the provider services.
+        vpn-provisioner =
+          { pkgs, lib, ... }:
+          {
+            imports = [ ./vpn-provisioner/module.nix ];
+            services.vpnwrap.provisioner.package =
+              lib.mkDefault
+                self.packages.${pkgs.stdenv.hostPlatform.system}.vpn-provisioner;
+          };
+
+        # The sandbox on its own: the command that takes a configuration.
+        sandbox =
+          { pkgs, lib, ... }:
+          {
+            imports = [ ./sandbox/module.nix ];
+            services.vpnwrap.sandbox.package =
+              lib.mkDefault
+                self.packages.${pkgs.stdenv.hostPlatform.system}.sandbox;
+          };
+      };
 
       devShells = forAllSystems (
         system:
@@ -222,7 +223,7 @@
         {
           default = pkgs.mkShell {
             packages =
-              (runtimeInputs pkgs)
+              (sandboxRuntimeInputs pkgs)
               ++ (with pkgs; [
                 cargo
                 rustc

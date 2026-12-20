@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/vpn-identity"]
+members = ["vpn-provisioner/crates/vpn-identity"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,3 +10,5 @@ publish = false
 
 [workspace.dependencies]
 libc = "0.2"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+base64 = "0.22"

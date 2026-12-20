@@ -1,0 +1,309 @@
+#!/usr/bin/env bash
+# sandbox/bin/vpnwrap-sandbox: the sandbox client and command.
+#
+#   vpnwrap-sandbox --check
+#   vpnwrap-sandbox [--] <command> [args...]      # the configuration is on fd 3
+#
+# The configuration is the only input and it arrives on file descriptor 3:
+#
+#   vpnwrap-sandbox -- sleep 1 3< vpnwrap0.conf
+#
+# This file is the sandbox client: sandbox_check, sandbox_run and the helpers
+# they use. common.sh carries what the holder and the child share with it —
+# the constants, logging and the fragment parser. vpnwrap runs this command the
+# same way, so the sandbox has one entry point for the CLI and for a person.
+
+set -uo pipefail
+
+here=$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")
+if [[ -r $here/../libexec/vpnwrap/common.sh ]]; then
+	libexec=$here/../libexec/vpnwrap
+elif [[ -r $here/common.sh ]]; then
+	libexec=$here
+else
+	printf 'vpnwrap-sandbox: cannot find common.sh\n' >&2
+	exit 1
+fi
+# shellcheck source=common.sh
+. "$libexec/common.sh"
+
+sandbox_run_dir=
+sandbox_holder=
+
+# The holder maps the caller's uid to 0 and needs a subordinate range for the
+# stack's uid; without one there is no uid to run the stack at, and the
+# namespace would have no way out.
+require_subordinate_ids() {
+	local name uid file tool
+	name=$(id -un) || die "cannot determine your user name"
+	uid=$(id -u)
+
+	# newuidmap and newgidmap come from shadow, which NixOS installs as
+	# wrappers in /run/wrappers/bin; unshare --map-auto needs them on PATH.
+	for tool in newuidmap newgidmap unshare setpriv slirp4netns wg wg-quick nft ip; do
+		command -v "$tool" >/dev/null ||
+			die "$tool is not on PATH (NixOS puts newuidmap in /run/wrappers/bin)"
+	done
+
+	for file in /etc/subuid /etc/subgid; do
+		[[ -r $file ]] || continue
+		awk -F: -v name="$name" -v uid="$uid" '
+			$1 == name || $1 == uid { found = 1 }
+			END { exit !found }
+		' "$file" ||
+			die "no subordinate id range for $name in $file: add '$name:100000:65536' to /etc/subuid and /etc/subgid"
+	done
+}
+
+# sandbox_check: exit 0 if this host can build a sandbox. The caller asks before
+# it spends an identity.
+sandbox_check() {
+	require_subordinate_ids
+}
+
+# A SIGKILLed sandbox cannot clean up after itself: PDEATHSIG takes the holder,
+# the child and the stack with it, but the runtime directory — which holds a
+# 0600 file with the private key — stays until something removes it. The
+# directory is named after the sandbox's pid, so the next invocation can tell a
+# stale one from a live one without any state of its own.
+# Where a runtime directory may live. The caller's own tmpfs comes first: the
+# configuration in it carries the private key, so it should not reach a disk
+# when the host offers somewhere better than /tmp.
+runtime_bases() {
+	local base
+	for base in "${XDG_RUNTIME_DIR:-}" "${TMPDIR:-/tmp}"; do
+		[[ -n $base ]] && printf '%s\n' "$base"
+	done
+}
+
+runtime_base() {
+	local base
+	while IFS= read -r base; do
+		if [[ -d $base && -w $base ]]; then
+			printf '%s' "$base"
+			return 0
+		fi
+	done < <(runtime_bases)
+	return 1
+}
+
+sweep_stale_directories() {
+	local base dir pid
+	while IFS= read -r base; do
+		[[ -d $base ]] || continue
+		for dir in "$base"/vpnwrap.*; do
+			[[ -d $dir && -O $dir ]] || continue
+			pid=${dir##*/vpnwrap.}
+			pid=${pid%%.*}
+			[[ $pid =~ ^[0-9]+$ ]] || continue
+			[[ $pid == "$$" ]] && continue
+			kill -0 "$pid" 2>/dev/null && continue
+			rm -rf -- "$dir"
+		done
+	done < <(runtime_bases)
+}
+
+# shellcheck disable=SC2329 # invoked by the EXIT trap and at the end of sandbox_run
+sandbox_cleanup() {
+	local status=$?
+	if [[ -n $sandbox_holder ]] && kill -0 "$sandbox_holder" 2>/dev/null; then
+		kill -TERM "$sandbox_holder" 2>/dev/null
+		wait "$sandbox_holder" 2>/dev/null
+	fi
+	if [[ -n $sandbox_run_dir ]]; then
+		rm -rf -- "$sandbox_run_dir"
+		sandbox_run_dir=
+	fi
+	sandbox_holder=
+	return "$status"
+}
+
+# sandbox_validate_config <file>: every input requirement, in one place, before
+# any namespace exists. wg-quick knows none of the sandbox's own requirements —
+# the resolver, the IPv4 endpoint — and a keyless interface would fail only at
+# the handshake, so these are checked here rather than left to it.
+sandbox_validate_config() {
+	local config=$1 endpoint resolver
+
+	[[ -s $config ]] || die "the configuration is empty"
+
+	[[ -n $(fragment_value "$config" interface privatekey) ]] ||
+		die "the configuration has no private key"
+	[[ -n $(fragment_value "$config" interface address) ]] ||
+		die "the configuration has no address"
+
+	[[ -n $(fragment_value "$config" peer publickey) ]] ||
+		die "the configuration has no peer public key"
+	[[ -n $(fragment_value "$config" peer allowedips) ]] ||
+		die "the configuration has no allowed IPs"
+
+	endpoint=$(fragment_value "$config" peer endpoint)
+	[[ -n $endpoint ]] || die "the configuration has no endpoint"
+	[[ $endpoint =~ ^([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):[0-9]+$ ]] ||
+		die "the endpoint is not an IPv4 literal: $endpoint"
+
+	resolver=$(fragment_value "$config" interface dns)
+	[[ -n $resolver ]] || die "the configuration names no resolver"
+}
+
+# resolv.conf <fragment> <output>: the provider's resolver, reachable only
+# through the tunnel. The search domain and the host's options are deliberately
+# not inherited.
+#
+# The resolver is the standard `DNS=` key. The child strips it before wg-quick
+# runs, so wg-quick never writes the host's resolver.
+render_resolv_conf() {
+	local fragment=$1 out=$2 dns server
+	dns=$(fragment_value "$fragment" interface dns)
+	[[ -n $dns ]] || die "the configuration names no resolver"
+	{
+		printf '# vpnwrap: the provider resolver, reachable only through the tunnel\n'
+		while IFS= read -r server; do
+			server=${server// /}
+			[[ -n $server ]] && printf 'nameserver %s\n' "$server"
+		done <<<"${dns//,/$'\n'}"
+		printf 'options timeout:2 attempts:2\n'
+	} >"$out" || die "cannot write $out"
+}
+
+# nsswitch.conf <output>: the host's file with `hosts` forced to `files dns`.
+#
+# NixOS puts `mymachines` and `myhostname` before `dns`. Both answer out of the
+# host's /run, which a network namespace does not isolate, and a NOTFOUND from
+# either ends the lookup: inside the sandbox a name would never reach the
+# provider's resolver. `files dns` is the whole lookup we want here.
+render_nsswitch() {
+	local out=$1
+	{
+		if [[ -r /etc/nsswitch.conf ]]; then
+			awk '
+				/^[[:space:]]*hosts:/ {
+					if (!seen) { print "hosts: files dns"; seen = 1 }
+					next
+				}
+				{ print }
+				END { if (!seen) print "hosts: files dns" }
+			' /etc/nsswitch.conf
+		else
+			printf 'hosts: files dns\n'
+		fi
+	} >"$out" || die "cannot write $out"
+}
+
+# sandbox_run <configuration> <command> [args...]: build the namespace, run the
+# command in it, tear it down, and return the command's status. Every step
+# before the command either succeeds or exits.
+sandbox_run() {
+	local configuration=$1 status base
+	shift
+	(($#)) || die "the sandbox needs a command"
+	[[ -n $configuration ]] || die "the configuration is empty"
+
+	require_subordinate_ids
+
+	sweep_stale_directories
+	base=$(runtime_base) || die "no writable runtime directory: set XDG_RUNTIME_DIR or TMPDIR"
+	sandbox_run_dir=$(mktemp -d "$base/vpnwrap.$$.XXXXXXXX") ||
+		die "cannot create a runtime directory"
+
+	trap 'kill -TERM "${sandbox_holder:-}" 2>/dev/null' INT TERM HUP
+	trap sandbox_cleanup EXIT
+
+	# The configuration is the whole of the caller's input. The umask makes
+	# the file 0600 from the moment it exists; no other path ever holds it.
+	(
+		umask 077
+		printf '%s\n' "$configuration" >"$sandbox_run_dir/$VPNWRAP_INTERFACE.conf"
+	) || die "cannot write the configuration"
+	sandbox_validate_config "$sandbox_run_dir/$VPNWRAP_INTERFACE.conf"
+
+	render_resolv_conf "$sandbox_run_dir/$VPNWRAP_INTERFACE.conf" "$sandbox_run_dir/resolv.conf"
+	render_nsswitch "$sandbox_run_dir/nsswitch.conf"
+
+	# The handshake channels: 5 is the child's readiness, 6 its go signal,
+	# 7 the stack's readiness. They are opened read-write so that neither end
+	# blocks on open, and inherited by the holder.
+	mkfifo "$sandbox_run_dir/ready" "$sandbox_run_dir/go" "$sandbox_run_dir/stack" ||
+		die "cannot create the handshake channels"
+	exec 5<>"$sandbox_run_dir/ready" 6<>"$sandbox_run_dir/go" 7<>"$sandbox_run_dir/stack"
+
+	# --pdeathsig is the one thing a shell cannot do for itself: if the
+	# sandbox is SIGKILLed, the holder is killed with it, and its own children
+	# carry their own parent-death signals (reference/cli-lifecycle.md §7).
+	unshare --user --map-auto --map-root-user -- \
+		setpriv --pdeathsig=KILL -- "$VPNWRAP_LIBEXEC/namespace" "$sandbox_run_dir" "$@" 5>&5 6>&6 7>&7 &
+	sandbox_holder=$!
+
+	# Our copies are what would keep the channels open after the holder dies.
+	exec 5>&- 6>&- 7>&-
+
+	wait "$sandbox_holder"
+	status=$?
+
+	sandbox_cleanup
+	trap - EXIT INT TERM HUP
+	return "$status"
+}
+
+usage() {
+	cat <<'EOF'
+usage: vpnwrap-sandbox [--check] [--] <command> [args...]
+
+Runs <command> in a network namespace whose only external path is the WireGuard
+tunnel in the configuration on file descriptor 3. The command runs as you, with
+no capabilities; everything it sends leaves through the tunnel or not at all.
+Its exit status is vpnwrap-sandbox's.
+
+  --check  exit 0 if this host can build a sandbox, 1 otherwise
+  --       end of options; the command follows
+
+The configuration is read from fd 3, never from a path:
+
+  vpnwrap-sandbox -- sleep 1 3< vpnwrap0.conf
+
+Exit status is the command's own (128 + signal if it was killed), or 1 if the
+sandbox could not be built: the command never starts on a half-configured
+namespace.
+EOF
+}
+
+check=
+while (($#)); do
+	case $1 in
+	--check)
+		check=1
+		shift
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	--)
+		shift
+		break
+		;;
+	-*)
+		die "unknown option $1"
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+if [[ -n $check ]]; then
+	sandbox_check
+	exit 0
+fi
+
+(($#)) || {
+	usage >&2
+	exit 1
+}
+
+[[ -e /dev/fd/3 ]] ||
+	die "no configuration on fd 3 (vpnwrap-sandbox -- <command> 3< configuration)"
+configuration=$(cat <&3) || die "cannot read the configuration from fd 3"
+
+sandbox_run "$configuration" "$@"
+exit $?

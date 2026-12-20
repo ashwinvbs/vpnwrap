@@ -68,30 +68,44 @@ VM. Do not treat this tool alone as a security boundary for untrusted code.
 
 ## 3. Architecture
 
-Four processes, none of them privileged:
+Six processes, none of them privileged:
 
 ``` text
-vpnwrap (CLI, supervisor)           vpnwrap-provisioner@<provider>
+vpnwrap (CLI)                       vpnwrap-provisioner@<provider>
   ├─ parses argv                            ├─ holds one provider secret
-  ├─ generates a WireGuard keypair          ├─ mints/caches a provider token
-  ├─ asks a provisioner for a peer config   ├─ registers the caller's public key
-  ├─ stages the configuration               └─ returns a peer config
-  ├─ forks the holder, forwards signals
-  └─ tears down
+  ├─ runs vpn-identity-client               ├─ mints/caches a provider token
+  │   ├─ generates a WireGuard keypair      ├─ registers the caller's public key
+  │   ├─ asks for a peer config             └─ returns a peer config
+  │   └─ merges the key into it
+  └─ runs vpnwrap-sandbox, configuration on fd 3
         │
-        └── user namespace (uid 0 inside) + network namespace
-            ├─ holder     uid 0 in the userns, host netns
-            ├─ child      uid 0 in the userns, its own netns and mount ns
-            │             └─ vpnwrap0 (WireGuard), nft, the command
-            └─ stack      uid 1 in the userns, host netns: slirp4netns
-                          └─ tap0 (created inside the child's netns)
+        └── vpnwrap-sandbox (supervisor)
+            ├─ stages the configuration, the resolver and nsswitch
+            ├─ forks the holder, forwards signals
+            └─ tears down
+                 │
+                 └── user namespace (uid 0 inside) + network namespace
+                     ├─ holder     uid 0 in the userns, host netns
+                     ├─ child      uid 0 in the userns, its own netns and mount ns
+                     │             └─ vpnwrap0 (WireGuard), nft, the command
+                     └─ stack      uid 1 in the userns, host netns: slirp4netns
+                                   └─ tap0 (created inside the child's netns)
 ```
 
 There is no broker. The CLI reaches a provisioner through
 `vpn-identity-client`, the client half of the one compiled component, which owns
-the wire format (§5.2). The CLI, the holder and the child are shell scripts:
-they orchestrate `ip`, `wg-quick`, `nft`, `mount`, `setpriv` and the userspace
-stack, which is why no code of ours has to be compiled for them.
+the wire format (§5.2). The CLI, `vpnwrap-sandbox`, the holder and the child
+are shell scripts: they orchestrate `ip`, `wg-quick`, `nft`, `mount`, `setpriv`
+and the userspace stack, which is why no code of ours has to be compiled for
+them.
+
+The CLI runs the provisioner's client and `vpnwrap-sandbox` as processes, and
+the only thing between them is a wg-quick configuration on fd 3. The
+provisioner's client knows the provider, the keypair and the socket; it returns
+a configuration. `vpnwrap-sandbox` takes a configuration and a command; it
+knows nothing about where the configuration came from, and it owns the runtime
+directory, the staging and the teardown. That is why the sandbox can be used,
+and tested, with a configuration as its only input.
 
 The **holder** exists because of two facts that pull in opposite directions:
 the stack needs `CAP_SYS_ADMIN` in the child's user namespace to enter its
@@ -110,29 +124,38 @@ throttled provider returns a definite error and the CLI tries the next socket.
 ## 4. Request flow
 
 1.  The CLI parses `vpnwrap [--provider <name>] [--] <command> [args...]` and
-    generates a WireGuard keypair. The private half never leaves the process:
-    `wg genkey` prints it into a shell variable, the merge writes it into the
-    staged configuration (`0600`), and the variable is dropped. It is never in
-    argv, the environment, a log line or an error message.
-2.  It lists `/run/vpnwrap/provisioners/*.sock`, shuffles them, and sends its
-    public key to each in turn with `vpn-identity-client`. A definite failure
-    (10) or a transport failure (13) moves on to the next provider; an unknown
-    outcome (11) stops, because the key may already be registered and another
-    attempt would spend another identity.
+    runs `vpn-identity-client`. The client generates the keypair: 32 bytes from
+    the kernel CSPRNG (`getrandom(2)`), clamped exactly as `wg genkey` clamps
+    them, and the X25519 public key derived from that scalar. The private half
+    never reaches argv, the environment, a log line or an error message. It
+    leaves the client only inside the configuration on stdout, which the sandbox
+    writes into its own `0600` file.
+2.  The client lists `/run/vpnwrap/provisioners/*.sock`, shuffles them, and
+    sends the public key to each in turn. A definite failure (10) or a
+    transport failure (13) moves on to the next provider; an unknown outcome
+    (11) stops, because the key may already be registered and another attempt
+    would spend another identity.
 3.  The provisioner authenticates the caller from `SO_PEERCRED` (root, or a
     member of the `vpnwrap` group), reads its secret, obtains a token
     (cached in its state directory), fetches the provider's server list,
     picks a server, registers the public key, and returns a peer
     configuration.
-4.  The CLI merges `PrivateKey` into the fragment — and only that; the routing
-    directives are the sandbox's business — and hands the result to the holder.
-5.  The holder unshares the user namespace, forks the child into its own
-    network and mount namespaces, and starts the userspace stack at uid 1.
+4.  The client merges `PrivateKey` into the fragment — and only that; the
+    routing directives are the sandbox's business — and prints the
+    configuration. The CLI captures it and hands it to `vpnwrap-sandbox` on
+    fd 3 with the command.
+5.  `vpnwrap-sandbox` writes the configuration into its own runtime
+    directory and validates it in one place — private key, address, peer
+    public key, endpoint, allowed IPs, resolver — before it creates anything
+    else. It then unshares the user namespace, forks the child into
+    its own network and mount namespaces, and starts the userspace stack at
+    uid 1.
 6.  The child brings up the tunnel, the resolver, the nsswitch file and the
     firewall, and verifies them.
 7.  It starts the command as the caller's uid with no capabilities.
 8.  On exit, everything is torn down: the namespace dies with its last process,
-    the device with the namespace, and the keypair with the CLI.
+    the device with the namespace, and the key with the sandbox's runtime
+    directory.
 
 A provider may answer with a configuration that already carries a `PrivateKey`.
 The CLI then takes the fragment as it is, logs that the caller's keypair is
@@ -176,8 +199,7 @@ mapping live in that crate's `wire` module and nowhere else:
 vpn-identity-provisioner --provider <path to the provider script> \
                          [--socket <path>] [--timeout 90]
 
-vpn-identity-client      --socket /run/vpnwrap/provisioners/pia.sock \
-                         [--key-file <path>] [--output <path>]
+vpn-identity-client      [--socket-dir <dir>] [--provider <name>]
 ```
 
 The provisioner takes the **path** of the script to run, not a name and a
@@ -194,8 +216,11 @@ outside systemd. It handles one request at a time — which is also the
 serialisation the provider needs — logs the caller's `SO_PEERCRED` uid and gid
 for attribution, and never creates the socket itself under systemd.
 
-`vpn-identity-client` reads the public key from stdin unless `--key-file` is
-given, and writes the configuration to stdout unless `--output` is given.
+`vpn-identity-client` is the identity path `vpnwrap` runs: it generates the
+keypair (X25519 from `getrandom(2)`), lists `<dir>/*.sock` (or uses
+`--provider`), tries each in turn, retries on a definite (10) or transport (13)
+failure, stops on an unknown outcome (11), merges `PrivateKey`, and prints the
+configuration.
 
 **The wire format is private to this binary.** Nothing else speaks it, so it is
 not a compatibility surface and is as small as the job allows:
@@ -244,24 +269,22 @@ The configuration the script prints is a wg-quick fragment:
 [Interface]
 Address = 10.64.0.2/32
 MTU = 1420
+DNS = 10.0.0.243,10.0.0.242
 
 [Peer]
 PublicKey = <provider peer key>
 Endpoint = <ip>:<port>
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
-
-# vpnwrap: dns = 10.0.0.243,10.0.0.242
-# vpnwrap: probe = <name the provider's resolver answers>
 ```
 
 No `PrivateKey` unless the provider supplies one (the CLI adds the caller's
-otherwise). A `DNS=` line is accepted and turned into the resolver file by the
-CLI, then stripped before `wg-quick` runs: `wg-quick`'s own handling writes the
-host's resolver and is not namespace-aware, so the sandbox does that itself. The two comment directives are how provider knowledge
-reaches the caller without leaving the provider script: `wg-quick` ignores
-comments, and the CLI reads them to write `resolv.conf` and to run the
-readiness probe. A provider that cannot name a probe target fails closed.
+otherwise). The resolver is the standard `DNS=` key: the sandbox reads it,
+writes its own `resolv.conf`, and strips the line before `wg-quick` runs, so
+`wg-quick` never writes the host's resolver. The readiness probe is a fixed
+public name (`google.com`), not provider data: E5 only needs a name the
+provider's resolver answers, so a stable public name removes a per-provider
+contract.
 
 ### 5.3 Token handling
 
@@ -308,7 +331,7 @@ PIA is the only production backend. Others are added only when they can be
 tested against the provider, and each is a separate unit.
 
 The one provider that answers with a private key is `testvpn`, and it is
-test-only: it lives in `nix/tests/providers/`, is never installed by the
+test-only: it lives in `vpn-provisioner/tests/providers/`, is never installed by the
 package, and exists so the infrastructure can be tested against a real peer
 whose configuration is static (§10). A check asserts that the package ships
 `pia` and nothing else.
@@ -323,7 +346,7 @@ The step-by-step sequence, the failure paths and the ruleset are in
 Inside the caller's own user namespace, where it legitimately holds
 `CAP_NET_ADMIN` and `CAP_SYS_ADMIN`:
 
-1.  The CLI forks the **holder** under `unshare --user --map-auto
+1.  `vpnwrap-sandbox` forks the **holder** under `unshare --user --map-auto
     --map-root-user`: uid 0 in a new user namespace, still in the host network
     namespace. `--map-auto` maps the caller's uid to 0 and their subordinate
     range to 1.., which is where the stack's uid comes from.
@@ -401,8 +424,9 @@ inherits no capability and finds no usable path:
 4.  **Verification runs before the `exec`** (§6.3). A failure tears the
     namespace down and the payload never starts.
 
-The supervisor does **not** need `PR_SET_DUMPABLE=0`: it lives in the host
-namespace and holds no capabilities, so a payload that traced it would gain
+The CLI and `vpnwrap-sandbox` do **not** need `PR_SET_DUMPABLE=0`: they live in
+the host namespace and hold no capabilities, so a payload that traced them
+would gain
 nothing it does not already have as the caller. It was required in the earlier
 single-process design, where the process that built the namespace also held the
 capabilities.
@@ -411,10 +435,11 @@ None of this needs a compiled launcher: `setpriv` makes invariants 1 and 3 hold
 and `nft` makes invariant 2 hold, all off-the-shelf tools. The one piece a
 shell cannot do for itself is `PR_SET_PDEATHSIG`, and `setpriv
 --pdeathsig=KILL` supplies it: the holder, the child and the stack each carry a
-parent-death signal, so a `SIGKILL`ed supervisor takes the whole tree with it
-instead of leaving a payload running inside a tunnel nobody is watching. What
-it cannot do is remove the runtime directory it never got to clean, so the
-runtime directory is named after the supervisor's pid and the next invocation
+parent-death signal, so a `SIGKILL`ed CLI takes the sandbox command and the
+whole tree with it instead of leaving a payload running inside a tunnel nobody
+is watching. What it cannot do is remove the runtime directory it never got to
+clean, so the runtime directory is named after the sandbox command's pid and
+the next invocation
 sweeps the ones whose pid is gone — the directory holds a `0600` file with the
 private key, and leaving that behind is not acceptable hygiene.
 
@@ -431,8 +456,9 @@ Before the command starts, verify from inside the namespace:
     waited for, because the first handshake can be lost while the provider's
     side is still coming up and WireGuard retries it after `REKEY_TIMEOUT`
     (5 s);
--   a DNS query for the provider's probe name succeeds. It goes through the
-    resolver the provider named, which is only reachable through the tunnel;
+-   a DNS query for the fixed probe name (`google.com`) succeeds. It goes
+    through the resolver the provider named, which is only reachable through
+    the tunnel;
     it is asked with `getent -s dns`, so `/etc/hosts` cannot satisfy it, and
     not with ICMP, which the userspace stack cannot carry;
 -   the command's own capability sets are empty — checked by running the same
@@ -483,14 +509,19 @@ interfaces — but they are visible.
 
 ## 7. Key handling
 
--   The **caller** generates the keypair, in its own runtime directory, `0600`.
--   Only the public key is sent to the provisioner. The provisioner never sees,
-    stores, or writes private key material; there is no keys directory, no
-    purge, no handoff.
+-   The **caller** generates the keypair and merges it into the fragment; the
+    sandbox writes it into a `0600` file in its own runtime directory. The key
+    is 32 bytes from `getrandom(2)`, clamped as `wg genkey` clamps, and the
+    public half is the X25519 base-point product (`x25519-dalek`); a
+    known-answer test pins the derivation to `wg`. Only the public key is sent
+    to the provisioner. The provisioner never sees, stores, or writes private
+    key material; there is no keys directory, no purge, no handoff.
 -   The private key never appears in argv, the environment, logs or error text.
--   The runtime directory that holds it prefers the caller's own tmpfs
+    It reaches `vpnwrap-sandbox` on fd 3, never as a path in argv.
+-   The sandbox's runtime directory prefers the caller's own tmpfs
     (`$XDG_RUNTIME_DIR`) over the system temp directory, so on a normal host it
-    never reaches a disk. The key dies with the CLI process or that directory.
+    never reaches a disk. The key dies with the sandbox process or that
+    directory.
 
 ## 8. Security model
 
@@ -538,11 +569,17 @@ the self-service case.
 
 ## 9. NixOS integration
 
--   `packages.default`: the CLI and sandbox scripts, the provider scripts, and
-    both identity binaries (the provider is a unit argument, not a build
-    variant).
+-   `packages.default`: the command. It depends on `packages.vpn-provisioner`
+    (the identity binaries, the provider scripts, the provisioned client) and
+    `packages.sandbox` (the sandbox client, the holder and the child), which are
+    outputs of their own so each can be installed and tested alone.
+-   **Three modules, one namespace.** `vpn-provisioner/module.nix` owns
+    `services.vpnwrap.provisioner` and sets up the provider services;
+    `sandbox/module.nix` owns `services.vpnwrap.sandbox` and installs the
+    sandbox command; `vpnwrap/module.nix` owns `services.vpnwrap.enable` and
+    imports both, turning both on. A host can import either half alone.
 -   **A template pair plus one instantiation per provider**, generated by
-    `nix/module.nix` from `services.vpnwrap.providers`:
+    `vpn-provisioner/module.nix` from `services.vpnwrap.provisioner.providers`:
 
     ``` ini
     vpnwrap-provisioner@.socket    ListenStream=/run/vpnwrap/provisioners/%i.sock
@@ -566,21 +603,21 @@ the self-service case.
     unit starts.
 -   `/run/vpnwrap/provisioners` is created once by tmpfiles (`0755 root:root`);
     a shared `RuntimeDirectory` would change owner as instances start and stop.
--   `services.vpnwrap.providersDirectory` defaults to the package's own
-    provider directory and can point elsewhere, so a local provider script does
-    not need a rebuild — and so the module's own test can use a stand-in.
+-   `services.vpnwrap.provisioner.providersDirectory` defaults to the package's
+    own provider directory and can point elsewhere, so a local provider script
+    does not need a rebuild — and so the module's own test can use a stand-in.
 -   A `vpnwrap` group owns the sockets; the operator adds users.
 -   Secrets live in `/etc/vpnwrap/secrets/<provider>`, root-owned, outside
     the Nix store, never in the store or world-readable configuration.
 -   Host prerequisites: unprivileged user namespaces enabled, a subuid/subgid
     range for each user who runs the CLI, `newuidmap`/`newgidmap` on the
     user's `PATH` (NixOS installs them as wrappers in `/run/wrappers/bin`), and
-    `slirp4netns` in the CLI's closure, which the package's wrapper provides.
+    `slirp4netns` in the sandbox package's closure, which its wrapper provides.
 -   No `nixosConfiguration` may add users to the group automatically.
 
 ## 10. Testing strategy
 
--   **Shell**: `shellcheck` over `bin/` and `libexec/`, plus the VM tests as the
+-   **Shell**: `shellcheck` over the three shell trees, plus the VM tests as the
     behavioural gate. A shell script has no unit tests of its own; the
     invariants and the failure paths are asserted in the VM, where they can
     actually be exercised.
@@ -595,9 +632,10 @@ the self-service case.
         the one the fragment names, the tap and its DNS proxy are unreachable,
         the stack's uid is 1 inside and the first subordinate id outside, the
         exit status propagates, nothing is left behind after a `SIGKILL`ed
-        supervisor, and a missing identity means the command never starts.
+        sandbox, and a configuration without a private key means the command
+        never starts.
         It is the only live one: its tunnel is the endpoint in
-        `nix/tests/providers/testvpn/sandbox.conf`, a real provider's
+        `sandbox/tests/testvpn/sandbox.conf`, a real provider's
         configuration provisioned by hand and gitignored: VPNBook generates it
         in the browser and hands it over with a private key, so it cannot be
         fetched by a script and no key material belongs in the repository. The
@@ -640,13 +678,13 @@ the self-service case.
 
 Six stages, one patch each, each leaving the tree green.
 
-1.  **Identity crate.** Workspace and `crates/vpn-identity`: `wire.rs`
+1.  **Identity crate.** Workspace and `vpn-provisioner/crates/vpn-identity`: `wire.rs`
     (framing, statuses, exit codes), `bin/provisioner.rs` (socket activation
     with a `--socket` fallback, `SO_PEERCRED` logging, one request at a time,
     deadline → `unknown`, stderr to the journal), `bin/client.rs`. Flake with
     `packages.default` and fmt/clippy/test checks. Exit: the round trip against
     a stub provider script, every status covered.
-2.  **PIA provider script.** `libexec/vpnwrap/providers/pia/provisioner`: secret from
+2.  **PIA provider script.** `vpn-provisioner/libexec/vpnwrap/providers/pia/provisioner`: secret from
     `$CREDENTIALS_DIRECTORY`, token file in `$STATE_DIRECTORY`, server list,
     `addKey` via `curl` with the vendored CA and the `cn` → IP mapping,
     definite/unknown classification, 429 cooldown, no token or URL on stderr.
@@ -655,34 +693,37 @@ Six stages, one patch each, each leaving the tree green.
     harness was later removed, because it reached the script through
     environment overrides the deployed invocation never takes; §10 says what
     covers the script instead.
-3.  **Sandbox scripts.** `libexec/vpnwrap/namespace` (the holder: user
-    namespace, child, stack at uid 1 via `setpriv`), `libexec/vpnwrap/sandbox`
+3.  **Sandbox scripts.** `sandbox/libexec/vpnwrap/namespace` (the holder: user
+    namespace, child, stack at uid 1 via `setpriv`), `sandbox/libexec/vpnwrap/sandbox`
     (the child: `wg-quick`, routes, `resolv.conf` and `nsswitch.conf` binds,
-    nscd, the nft ruleset, verify, `setpriv`, `exec`), `libexec/vpnwrap/common.sh`
-    and the supervisor loop in `bin/vpnwrap`. Exit: the VM test asserts the
-    four invariants, fail-closed behaviour and no leftovers. This stage cannot
-    be faked; do not replace its VM test with a fake.
-4.  **CLI wiring.** argv, keypair, provider discovery and fallback on 10/13,
-    configuration merge, sandbox invocation. Exit: end to end in the VM with
-    the stub provider — the command's traffic traverses the tunnel, the
-    underlay capture is clean, and the exit status is propagated.
-5.  **Module and flake.** Commit `nix/module.nix` (template pair plus one
-    instantiation per provider), the secrets directory, the group, the host
-    prerequisites and the tool `PATH`; `nixosModules.default` and the
-    provisioner VM test join `nix flake check`. Exit: the gate is green and a
-    reference host boots with one provider.
+    nscd, the nft ruleset, verify, `setpriv`, `exec`),
+    `sandbox/libexec/vpnwrap/common.sh` and the client in
+    `sandbox/bin/vpnwrap-sandbox`, whose only input is the configuration on
+    fd 3. Exit: the VM test asserts the four
+    invariants, fail-closed behaviour and no leftovers. This stage cannot be
+    faked; do not replace its VM test with a fake.
+4.  **Client wiring.** The client's acquisition mode, `sandbox_run`, and the
+    `vpnwrap-sandbox` command; `vpnwrap` runs both as processes. Exit: the two
+    clients are covered by their own
+    tests (the provisioner round trip and the live sandbox VM); `vpnwrap` is
+    the wiring and has no test of its own for now.
+5.  **Modules and flake.** `vpn-provisioner/module.nix` (template pair plus one
+    instantiation per provider, the secrets directory, the group),
+    `sandbox/module.nix`, `vpnwrap/module.nix` importing both; the provisioner
+    VM test in `nix flake check`, the sandbox VM test as an app. Exit: the gate
+    is green and a reference host boots with one provider.
 6.  **Hardening.** `setpriv --pdeathsig=KILL` on the holder, the child and the
-    stack, and a sweep of the runtime directories a `SIGKILL`ed supervisor left
-    behind (the test kills a supervisor and asserts that nothing survives and
-    that the next run removes the directory). Still deferred, each with its own
+    stack, and a sweep of the runtime directories a `SIGKILL`ed sandbox left
+    behind (the test kills it and asserts that nothing survives and that the
+    next run removes the directory). Still deferred, each with its own
     test when it is wanted: the privileged one-shot helper (§8.3), Mullvad as a
     second provider (it can only be added when it can be tested against the
     provider), qemu tap support.
 
 The order matters: the provider script is testable without a namespace, so
 stages 1–2 give a working identity path before any networking is involved, and
-the CLI comes after the sandbox because it is only the supervisor plus the
-identity client.
+the command comes last because it is the two clients and the wiring between
+them.
 
 ## 12. Decisions and open questions
 
@@ -701,8 +742,8 @@ Resolved:
     is a directory listing and starting is lazy.
 -   The sandbox is an unprivileged user namespace with a userspace transport;
     the kernel transport is deferred with the helper.
--   The CLI, the holder and the sandbox child are shell scripts; the identity
-    crate is the only compiled component. The capability work is done by
+-   The CLI, `vpnwrap-sandbox`, the holder and the child are shell scripts; the
+    identity crate is the only compiled component. The capability work is done by
     `setpriv` alone: the bounding-set drop for the payload and the ambient set
     for the stack.
 -   A holder process inside the user namespace starts the stack, because the
@@ -717,21 +758,24 @@ Resolved:
     weights.
 -   The sandbox confines network egress only; it is not a boundary for hostile
     code and does not constrain the user.
+-   The readiness probe is a fixed public name (`google.com`), not provider
+    data: E5 only needs a name the provider's resolver answers, so a stable
+    public name removes a per-provider contract.
 
 Open:
 
 -   Whether a qemu tap (`-netdev tap`) is supported, which requires forwarding
     and a pre-created fd.
--   The readiness probe name per provider: PIA's resolver answers public names,
-    so the fragment names one; a provider that cannot name a target fails
-    closed.
 -   Per-provider connection limits (Mullvad's device limit, IVPN's per-key
     sessions) and how a failure to obtain an identity is surfaced.
 
 ## 13. Instructions to the implementation agent
 
 -   Prefer `wg-quick`, `ip`, `nft`, `setpriv` and the userspace stack over
-    hand-rolled code. The scripts should read as the sequence in §6.1.
+    hand-rolled code. The scripts should read as the sequence in §6.1. The one
+    exception is the keypair: the client uses `x25519-dalek` rather than
+    spawning `wg`, so the identity binary has no tool dependency; a
+    known-answer test pins the derivation to `wg pubkey`.
 -   Never put credentials, tokens or private keys in the Nix store, argv, the
     environment, logs or error text. The provisioner holds one secret; the
     caller holds one key.
@@ -743,6 +787,10 @@ Open:
 -   Keep the wire format inside the identity crate. Provider scripts and the
     CLI use the binaries as processes — stdin, stdout, exit code — and never
     parse or produce frames.
+-   Keep the boundary: the CLI produces a wg-quick configuration and hands it
+    to `vpnwrap-sandbox` on fd 3; the sandbox takes a configuration and a
+    command, and nothing else. A change that makes either side know the
+    other's internals is a design change, not an implementation detail.
 -   Do not add a provider that returns a private key without revisiting §5.4.
 -   Test privileged and network behaviour in a VM, never on a development
     host's network.
@@ -754,56 +802,69 @@ vpnwrap/
 ├── flake.nix  flake.lock
 ├── Cargo.toml  Cargo.lock            # workspace; one member today
 ├── design.md                          # this document
-├── bin/
-│   └── vpnwrap                        # shell: argv, provider choice, supervisor, teardown
-├── libexec/vpnwrap/
-│   ├── common.sh                      # shell: config merge, resolv.conf, nsswitch, ruleset, logging
-│   ├── namespace                      # shell: userns holder; forks the child and the uid-1 stack
-│   ├── sandbox                        # shell: child; configure, verify, setpriv, exec
-│   └── providers/
-│       └── pia/
-│           ├── provisioner            # shell: secret, token, server list, addKey, fragment
-│           └── ca.rsa.4096.crt        # the provider's CA, vendored (not a secret)
-├── crates/
-│   └── vpn-identity/                  # Rust, std + libc
-│       ├── Cargo.toml
-│       └── src/
-│           ├── wire.rs                # framing, statuses, exit codes (the only copy)
-│           ├── bin/provisioner.rs     # `vpn-identity-provisioner`
-│           └── bin/client.rs          # `vpn-identity-client`
-│       └── tests/
-│           └── roundtrip.rs           # provisioner + client against a stub script
+├── vpn-provisioner/                   # the identity side: get a configuration
+│   ├── package.nix                    # binaries and providers
+│   ├── module.nix                     # services.vpnwrap.provisioner: the provider units
+│   ├── libexec/vpnwrap/
+│   │   └── providers/
+│   │       └── pia/
+│   │           ├── provisioner        # shell: secret, token, server list, addKey, fragment
+│   │           └── ca.rsa.4096.crt    # the provider's CA, vendored (not a secret)
+│   ├── crates/
+│   │   └── vpn-identity/              # Rust: the provisioner and the client
+│   │       ├── Cargo.toml
+│   │       ├── src/
+│   │       │   ├── wire.rs            # framing, statuses, exit codes (the only copy)
+│   │       │   └── bin/{provisioner,client}.rs  # client: keypair (x25519), choose, merge
+│   │       └── tests/roundtrip.rs     # provisioner + client against a stub script
+│   └── tests/
+│       ├── provisioner.nix  provisioner.py
+│       └── providers/testvpn/{provisioner,provisioner.conf}
+├── sandbox/                           # the sandbox side: run a command under a configuration
+│   ├── package.nix                    # client, holder, child, command
+│   ├── module.nix                     # services.vpnwrap.sandbox: installs the package
+│   ├── bin/
+│   │   └── vpnwrap-sandbox            # the command and the client: the configuration on fd 3
+│   ├── libexec/vpnwrap/
+│   │   ├── common.sh                  # fragment parser and logging
+│   │   ├── namespace                  # userns holder; forks the child and the uid-1 stack
+│   │   └── sandbox                    # child; configure, verify, setpriv, exec
+│   └── tests/
+│       ├── sandbox.nix  sandbox.py    # the four invariants, teardown, fail-closed (live)
+│       └── testvpn/sandbox.conf       # the live configuration (gitignored)
+├── vpnwrap/                           # the command
+│   ├── package.nix                    # the wrapper: puts the provisioner client and the sandbox command on PATH
+│   ├── module.nix                     # services.vpnwrap: imports both, turns both on
+│   └── bin/vpnwrap                    # runs both clients as processes; the configuration on fd 3
 ├── reference/
 │   ├── cli-lifecycle.md               # the CLI sequence, failure paths, ruleset
 │   └── providers.md                   # (planned) provider API notes
-└── nix/
-    ├── module.nix                     # template socket + service, one instance per provider
-    └── tests/
-        ├── providers/
-        │   ├── testvpn                # the test-only backend
-        │   ├── provisioner.conf       # the provisioner test's fragment (tracked)
-        │   └── sandbox.conf           # the sandbox test's configuration (gitignored)
-        ├── sandbox.nix  sandbox.py    # the four invariants, teardown, fail-closed (live)
-        └── provisioner.nix  provisioner.py
-                                       # socket activation, the group gate, no secrets
 ```
 
-Three rules that keep the shape honest:
+Five rules that keep the shape honest:
 
-- **`bin/` and `libexec/` are the product; `crates/` is one crate.** If a second
-  compiled component appears (the `PDEATHSIG` shim), it goes in `crates/` next
-  to `vpn-identity`, not into the shell tree.
-- **Provider logic only in `libexec/vpnwrap/providers/<provider>/`.** Each
-  provider is a directory holding a `provisioner` script and the files it needs
-  (a CA, for PIA), so nothing it depends on lives somewhere else. The script
-  prints the wg-quick fragment on stdout and signals the outcome with its exit
-  code (0 / 10 / 11); it never speaks the socket and never prints a token or an
-  `addKey` URL.
+- **Three components, one boundary: the configuration.** The provisioner client
+  returns a wg-quick configuration; the sandbox client takes one and a command.
+  The provisioner client never creates a namespace, and the sandbox client never
+  talks to a provisioner. If a change needs the two to agree on anything else,
+  the boundary is in the wrong place.
+- **`vpnwrap-sandbox` is the sandbox client.** Its helpers are prefixed
+  (`sandbox_*`, `VPNWRAP_*`) because it shares `common.sh` with the holder and
+  the child. The CLI runs both clients as processes: the provisioner's result
+  reaches the sandbox on fd 3.
+- **The compiled surface is `vpn-provisioner/crates/`.** A second compiled
+  component goes under the project that owns it, not into a shell tree.
+- **Provider logic only in `vpn-provisioner/libexec/vpnwrap/providers/<provider>/`.**
+  Each provider is a directory holding a `provisioner` script and the files it
+  needs (a CA, for PIA), so nothing it depends on lives somewhere else. The
+  script prints the wg-quick fragment on stdout and signals the outcome with its
+  exit code (0 / 10 / 11); it never speaks the socket and never prints a token
+  or an `addKey` URL.
 - **The identity crate is the only thing that knows the wire format.** The
   scripts use its binaries as processes: stdin, stdout, exit code.
 
-Checks that run in `nix flake check`: `shellcheck` over the shell tree, the
-identity crate's unit and round-trip tests, the provisioner VM test, `nixfmt`,
-the `providers` check and module evaluation. The sandbox VM test is the live one
-and is an app, not a check (see §10).
-
+Checks that run in `nix flake check`: `shellcheck` over the three shell trees,
+the identity crate's unit and round-trip tests, the provisioner VM test,
+`nixfmt`, the `providers` check and module evaluation. The sandbox VM test is
+the live one and is an app, not a check (see §10). `vpnwrap` has no tests of its
+own for now: it is the two clients and the wiring between them.

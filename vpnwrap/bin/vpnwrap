@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# vpnwrap/bin/vpnwrap: the command.
+#
+#   vpnwrap [--provider <name>] [--] <command> [args...]
+#
+# It runs the provisioner's client and the sandbox command, and holds the only
+# thing they share: the result of the first is the input of the second, on fd 3.
+# The provisioner's client generates the keypair and returns a wg-quick
+# configuration; vpnwrap-sandbox runs the command under it. Nothing else passes
+# between them.
+#
+# It holds no capability and never enters the namespaces it starts.
+
+set -uo pipefail
+
+log() {
+	printf 'vpnwrap: %s\n' "$*" >&2
+}
+
+die() {
+	log "$*"
+	exit 1
+}
+
+usage() {
+	cat <<'EOF'
+usage: vpnwrap [--provider <name>] [--] <command> [args...]
+
+Runs <command> in a network namespace whose only external path is a WireGuard
+tunnel. The command runs as you, with no capabilities; everything it sends
+leaves through the tunnel or not at all. Its exit status is vpnwrap's.
+
+  --provider <name>  use this provisioner instead of choosing one at random
+  --                 end of options; the command follows
+
+Exit status is the command's own (128 + signal if it was killed), or 1 if the
+sandbox could not be built: the command never starts on a half-configured
+namespace.
+EOF
+}
+
+provider=
+
+while (($#)); do
+	case $1 in
+	--provider)
+		[[ $# -ge 2 ]] || die "--provider needs a name"
+		provider=$2
+		shift 2
+		;;
+	--)
+		shift
+		break
+		;;
+	-h | --help)
+		usage
+		exit 0
+		;;
+	-*)
+		die "unknown option $1"
+		;;
+	*)
+		break
+		;;
+	esac
+done
+
+(($#)) || {
+	usage >&2
+	exit 1
+}
+
+command -v vpnwrap-sandbox >/dev/null ||
+	die "vpnwrap-sandbox is not on PATH: run the packaged vpnwrap"
+
+# The host prerequisites belong to the sandbox, so the sandbox answers for them.
+# Ask before an identity is spent: a missing subordinate id range is not worth a
+# registration.
+vpnwrap-sandbox --check || exit 1
+
+# The result of the provisioner's client is the whole input of the sandbox
+# command. It reaches it on fd 3, so the private key is in this variable and the
+# pipe, never in a file the CLI owns.
+if [[ -n $provider ]]; then
+	configuration=$(vpn-identity-client --provider "$provider") || exit 1
+else
+	configuration=$(vpn-identity-client) || exit 1
+fi
+
+sandbox_pid=
+
+# shellcheck disable=SC2329 # invoked by the EXIT trap
+cleanup() {
+	local status=$?
+	if [[ -n $sandbox_pid ]] && kill -0 "$sandbox_pid" 2>/dev/null; then
+		kill -TERM "$sandbox_pid" 2>/dev/null
+		wait "$sandbox_pid" 2>/dev/null
+	fi
+	return "$status"
+}
+trap cleanup EXIT
+trap 'kill -TERM "${sandbox_pid:-}" 2>/dev/null' INT TERM HUP
+
+# PDEATHSIG takes the sandbox command down with a SIGKILLed CLI; the command's
+# own PDEATHSIG chain then takes the holder, the child and the stack.
+setpriv --pdeathsig=KILL -- vpnwrap-sandbox -- "$@" 3< <(printf '%s\n' "$configuration") &
+sandbox_pid=$!
+
+wait "$sandbox_pid"
+status=$?
+exit "$status"

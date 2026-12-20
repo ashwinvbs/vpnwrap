@@ -10,21 +10,29 @@ each step.
 
 | Actor | Implementation | Lives in | Does | Privileges |
 | --- | --- | --- | --- | --- |
-| **Supervisor** | shell (`bin/vpnwrap`) | host user and network namespace | stage the files, fork the holder, forward signals, tear down | none |
-| **Holder** | shell (`libexec/vpnwrap/namespace`) | caller's user namespace (uid 0), host network namespace | fork the child, start the stack, supervise, report the status | `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` **inside the user namespace only** |
-| **Child** | shell (`libexec/vpnwrap/sandbox`) | caller's user namespace (uid 0), its own network and mount namespaces | configure the tunnel, resolver and firewall, verify, `setpriv`, `exec` the command | `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` **inside the user namespace only, until the `exec`** |
+| **CLI** | shell (`vpnwrap/bin/vpnwrap`) | host | parse argv, run `vpn-identity-client`, run `vpnwrap-sandbox` with the configuration on fd 3, wait | none |
+| **Sandbox command** | shell (`sandbox/bin/vpnwrap-sandbox`) | host user and network namespace | read the configuration on fd 3, stage the files, fork the holder, forward signals, tear down | none |
+| **Holder** | shell (`sandbox/libexec/vpnwrap/namespace`) | caller's user namespace (uid 0), host network namespace | fork the child, start the stack, supervise, report the status | `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` **inside the user namespace only** |
+| **Child** | shell (`sandbox/libexec/vpnwrap/sandbox`) | caller's user namespace (uid 0), its own network and mount namespaces | configure the tunnel, resolver and firewall, verify, `setpriv`, `exec` the command | `CAP_NET_ADMIN`/`CAP_SYS_ADMIN` **inside the user namespace only, until the `exec`** |
 | **Userspace stack** | `slirp4netns` | caller's user namespace (uid 1), host network namespace; tap inside the child's | carry the tunnel's encapsulated packets over host sockets | `CAP_NET_ADMIN`+`CAP_SYS_ADMIN` inside the user namespace, at a **different uid** |
 
-The split matters. Only the child can configure its network namespace, and only
-inside a namespace the caller's user namespace owns. The supervisor cannot see
-the child's namespace. And the stack needs two things at once: membership of
-the caller's user namespace, to enter the child's network namespace; and the
-host's network namespace, because that is where its sockets have to live. That
-is why the holder exists: it is in the user namespace, so it can start the
-stack there, and it is in the host's network namespace, so the stack it starts
-stays there too.
+The **CLI** runs `vpn-identity-client` and `vpnwrap-sandbox`, and the only
+thing between them is a wg-quick configuration on fd 3. The client knows the
+provider, the keypair and the socket; `vpnwrap-sandbox` knows the configuration
+and the command. Neither can see the other's state, which is what lets the
+sandbox be tested with a configuration as its only input.
 
-All four are orchestration: `ip`, `wg-quick`, `nft`, `mount`, `setpriv`,
+The split matters. Only the child can configure its network namespace, and only
+inside a namespace the caller's user namespace owns. The sandbox command
+cannot see the child's namespace. And the stack needs two things at once:
+membership of the caller's user namespace, to enter the child's network
+namespace; and the host's network namespace, because that is where its sockets
+have to live. That is why
+the holder exists: it is in the user namespace, so it can start the stack
+there, and it is in the host's network namespace, so the stack it starts stays
+there too.
+
+All of them are orchestration: `ip`, `wg-quick`, `nft`, `mount`, `setpriv`,
 `slirp4netns`. No code of ours is compiled for any of them — the identity crate
 is the only compiled component in the project, and it is not involved in the
 sandbox at all.
@@ -34,13 +42,16 @@ sandbox at all.
 ```mermaid
 sequenceDiagram
     autonumber
-    participant S as Supervisor (shell, host)
+    participant S as CLI (shell, host)
+    participant D as vpnwrap-sandbox (shell, host)
     participant H as Holder (shell, userns, host netns)
     participant C as Child (shell, userns, own netns)
     participant U as Stack (slirp4netns, uid 1, host netns)
 
-    S->>S: stage vpnwrap0.conf (0600), resolv.conf, nsswitch.conf
-    S->>H: unshare --user --map-auto --map-root-user
+    S->>S: vpn-identity-client: keypair, choose, merge
+    S->>D: vpnwrap-sandbox -- cmd, configuration on fd 3
+    D->>D: stage vpnwrap0.conf (0600), resolv.conf, nsswitch.conf
+    D->>H: unshare --user --map-auto --map-root-user
     H->>C: unshare --net --mount, then the child script
     C->>C: bring up lo, report ready
     H->>H: open /proc/CHILD/ns/net (ptrace access, uid 0)
@@ -55,13 +66,15 @@ sequenceDiagram
     C->>C: verify
     alt verification fails
         C-->>H: exit non-zero
-        H-->>S: exit non-zero (the command never started)
+        H-->>D: exit non-zero (the command never started)
+        D-->>S: exit non-zero
     else verification passes
         C->>C: setpriv (no capabilities), exec the command
         C-->>H: exit status
-        H-->>S: exit status
+        H-->>D: exit status
+        D-->>S: exit status
     end
-    S->>S: remove the runtime directory
+    D->>D: remove the runtime directory
 ```
 
 Two steps in that diagram are load-bearing and easy to get wrong:
@@ -77,29 +90,30 @@ Two steps in that diagram are load-bearing and easy to get wrong:
 
 ## 3. Phases
 
-### 0. Identity (supervisor, before any namespace)
+### 0. Identity (`vpn-identity-client`, before any namespace)
 
 | Step | Operation | Enforces |
 | --- | --- | --- |
-| 0.1 | `wg genkey` into a shell variable, `wg pubkey` from it | the private key is never in argv, the environment, a log line or an error |
-| 0.2 | list `<socket dir>/*.sock`, shuffle, try each with `vpn-identity-client` | the caller picks the provider, at random, with no weights |
+| 0.0 | `vpnwrap-sandbox --check`: the host prerequisites | the host can build a sandbox, before an identity is spent |
+| 0.1 | 32 bytes from `getrandom(2)`, clamped; the X25519 public key from that scalar | the private key is never in argv, the environment, a log line or an error |
+| 0.2 | list `<socket dir>/*.sock`, shuffle, ask each in turn | the caller picks the provider, at random, with no weights |
 | 0.3 | 10 or 13 → next provider; 11 → stop; 12 or anything else → stop | an unknown outcome is terminal: the key may already be registered |
-| 0.4 | merge `PrivateKey` into the fragment | the only thing the caller adds is its key; routing is the sandbox's |
+| 0.4 | merge `PrivateKey` into the fragment and print it; the CLI hands it to `vpnwrap-sandbox` on fd 3 | the only thing the caller adds is its key; routing is the sandbox's, and the key never lands in a file the CLI owns |
 
-### A. Prepare (supervisor, host namespace)
+### A. Prepare (`vpnwrap-sandbox`, host namespace)
 
 | Step | Operation | Enforces |
 | --- | --- | --- |
-| A1 | merge `PrivateKey` into the fragment → `vpnwrap0.conf`, mode `0600`, in a `0700` runtime dir under `$XDG_RUNTIME_DIR` (a tmpfs) or `$TMPDIR` | the key is never in argv or the environment, and on a normal host never on a disk |
-| A2 | write `resolv.conf` with the provider's resolver | DNS goes through the tunnel |
-| A3 | write `nsswitch.conf` with `hosts: files dns` | the host's `mymachines`/`myhostname` cannot answer, and cannot end the lookup |
-| A4 | check the host prerequisites: a subordinate id range, and `newuidmap`/`newgidmap` on `PATH` | a clear failure instead of a `unshare` error |
+| A1 | write the configuration to `vpnwrap0.conf`, mode `0600`, in a `0700` runtime dir under `$XDG_RUNTIME_DIR` (a tmpfs) or `$TMPDIR` | the key is never in argv or the environment, and on a normal host never on a disk |
+| A2 | validate it in one place: private key, address, peer public key, endpoint (IPv4 literal), allowed IPs, resolver | an unusable configuration fails before a namespace, the stack or a handshake wait |
+| A3 | write `resolv.conf` with the provider's resolver | DNS goes through the tunnel |
+| A4 | write `nsswitch.conf` with `hosts: files dns` | the host's `mymachines`/`myhostname` cannot answer, and cannot end the lookup |
+| A5 | re-check the host prerequisites: a subordinate id range, and `newuidmap`/`newgidmap` on `PATH` | a clear failure instead of a `unshare` error; the CLI already ran `vpnwrap-sandbox --check` before spending an identity |
 
-No `PR_SET_DUMPABLE` on the supervisor: it holds no capabilities, so a payload
-that traced it would gain nothing it does not already have as the caller.
+No `PR_SET_DUMPABLE` on the CLI: it holds no capability, so a payload that
+traced it would gain nothing it does not already have as the caller.
 
-`DNS=` is accepted in the fragment and used for `resolv.conf` (the `# vpnwrap:
-dns` directive is the fallback), then stripped from `vpnwrap0.conf` before
+`DNS=` is read for `resolv.conf`, then stripped from `vpnwrap0.conf` before
 `wg-quick` runs: `wg-quick`'s own handling writes the host's `/etc/resolv.conf`
 and is not namespace-aware.
 
@@ -111,7 +125,7 @@ and is not namespace-aware.
 | B2 | `unshare --net --mount` (child) | a network namespace owned by the user namespace, and a mount namespace to bind into |
 | B3 | `ip link set lo up`; `sysctl net.ipv6.conf.all.disable_ipv6=1` | the namespace is usable, and stays IPv4 |
 | B4 | report `ready`, wait for `go` | the child does not configure a tunnel before the tap exists |
-| B5 | `setpriv --pdeathsig=KILL` around the child | the sandbox dies if the supervisor is `SIGKILL`ed, which a shell cannot arrange for itself |
+| B5 | `setpriv --pdeathsig=KILL` around the child | the sandbox dies if the CLI is `SIGKILL`ed, which a shell cannot arrange for itself |
 
 ### C. Transport (holder starts, child waits)
 
@@ -147,7 +161,7 @@ which is why its data path stays on the host's network path.
 | E2 | the tunnel has its address and the peer the provider named (`wg show`) |
 | E3 | one default route, and it is the tunnel |
 | E4 | the ruleset is loaded, default-deny, and carries the tap rule |
-| E5 | the tunnel completes a handshake, and a DNS query for the provider's probe name answers — `getent -s dns`, so `/etc/hosts` and nscd cannot satisfy it, and not ICMP, which the stack cannot carry |
+| E5 | the tunnel completes a handshake, and a DNS query for the fixed probe name (`google.com`) answers — `getent -s dns`, so `/etc/hosts` and nscd cannot satisfy it, and not ICMP, which the stack cannot carry |
 | E6 | the capability drop works: run the same `setpriv` wrapper on a no-op and assert `CapEff` and `CapBnd` are zero |
 
 E5 waits for the handshake rather than assuming it: the first handshake can be
@@ -197,13 +211,13 @@ misconfigure its own namespace — add a route to the tap, or remove the ruleset
 That is the leak the drop closes, and the reason the builder must be our code
 and verification must pass before the `exec`.
 
-### G. Supervise and tear down (holder, then supervisor)
+### G. Supervise and tear down (holder, then `vpnwrap-sandbox`)
 
 | Step | Operation |
 | --- | --- |
 | G1 | the holder waits for the child *or* the stack; if the stack dies first it stops the command, because the namespace has lost its only network path |
-| G2 | the supervisor forwards `SIGINT`/`SIGTERM` to the holder, which forwards to the child and the stack |
-| G3 | on exit: the holder reaps both, the supervisor removes the runtime directory |
+| G2 | `vpnwrap-sandbox` forwards `SIGINT`/`SIGTERM` to the holder, which forwards to the child and the stack |
+| G3 | on exit: the holder reaps both, `vpnwrap-sandbox` removes the runtime directory |
 | G4 | the namespace, device and tap die with the last process in them |
 | G5 | exit with the child's status: its code, or `128 + signal` |
 
@@ -211,7 +225,7 @@ and verification must pass before the `exec`.
 
 ```mermaid
 flowchart TD
-    A["identity ready"] --> B["prepare: vpnwrap0.conf, resolv.conf, nsswitch.conf"]
+    A["CLI: identity ready, configuration on fd 3"] --> B["vpnwrap-sandbox: prepare vpnwrap0.conf, resolv.conf, nsswitch.conf"]
     B --> C["unshare: userns (holder), netns + mountns (child)"]
     C -->|"fail"| T1["teardown: nothing to undo"]
     C --> D["start stack, wait for the tap"]
@@ -234,7 +248,7 @@ Every arrow that leaves the happy path ends in the same place: the command is
 never started, the stack is killed, the runtime directory is removed, and the
 namespace disappears with its last process. There is no state on the host to
 reconcile --- the only thing that ever exists outside the namespace is the
-stack process and the runtime directory, both owned by the supervisor.
+stack process and the runtime directory, both owned by the CLI.
 
 ## 5. The ruleset
 
@@ -299,7 +313,7 @@ ends of that window are tool calls:
 | supervision | `$!`, `wait`, `trap`, `kill` |
 
 The one thing a shell cannot express is `PR_SET_DUMPABLE` / `PR_SET_PDEATHSIG`,
-and neither is required: the supervisor holds no capabilities to protect, and
+and neither is required: the CLI and `vpnwrap-sandbox` hold no capabilities to protect, and
 `PDEATHSIG` only closes the orphan-on-`SIGKILL` gap (§7).
 
 So the compiled surface of the whole project is the identity crate — the
@@ -307,17 +321,13 @@ provisioner and its client — which is not involved in the sandbox at all.
 
 ## 7. Open items
 
--   **Probe target**: which name the provider's resolver is guaranteed to
-    answer, per provider. PIA's answers public names, so the fragment names
-    one; a provider that cannot name a target fails closed rather than
-    skipping the probe.
 -   **Stack supervision**: the holder stops the command if the stack dies,
     which is the fail-closed direction. It does not restart it.
 -   **Orphans on `SIGKILL`**: closed by `setpriv --pdeathsig=KILL` on the
-    holder, the child and the stack. The residue is the runtime directory,
-    which a killed supervisor cannot remove; it is named after the supervisor's
-    pid and swept by the next invocation, unless that pid has been reused
-    first, in which case it waits for the run after that.
+    sandbox command, the holder, the child and the stack. The residue is the
+    runtime directory, which a killed `vpnwrap-sandbox` cannot remove; it is
+    named after its pid and swept by the next invocation, unless that pid has
+    been reused first, in which case it waits for the run after that.
 -   **`pasta`** as an alternative stack: it is a different way to satisfy the
     same split, and nothing in the design depends on `slirp4netns` beyond the
     netns-descriptor handoff.
