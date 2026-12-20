@@ -86,6 +86,9 @@ assert code.strip() == "13", "an outsider got %r, not a transport failure" % cod
 # --- no secret reaches the journal -------------------------------------------
 
 journal = client.succeed("journalctl -u %s --no-pager" % UNIT)
+# The provider is named after its directory, not after the script's file name,
+# which is `provisioner` for every provider.
+assert "serving provider testvpn" in journal, journal
 for secret in ("unused: testvpn needs no credential", "192.0.2.1:51820"):
     assert secret not in journal, "%r reached the journal" % secret
 

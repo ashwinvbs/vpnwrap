@@ -196,12 +196,18 @@ fn require_provider(script: &Path) -> Result<(), String> {
     }
 }
 
-/// The provider's name for the journal: the script's file name, since the path
-/// is long and the unit already names the provider.
+/// The provider's name for the journal. The layout is
+/// `providers/<name>/provisioner`, so the name is the directory when the script
+/// carries the conventional file name, and the file name otherwise.
 fn provider_name(script: &Path) -> String {
-    script
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
+    let file_name = script.file_name().map(|name| name.to_string_lossy());
+    if file_name.as_deref() == Some("provisioner") {
+        if let Some(directory) = script.parent().and_then(|parent| parent.file_name()) {
+            return directory.to_string_lossy().into_owned();
+        }
+    }
+    file_name
+        .map(|name| name.into_owned())
         .unwrap_or_else(|| script.display().to_string())
 }
 
