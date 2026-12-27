@@ -27,9 +27,10 @@ run=${1:?the sandbox needs a runtime directory}
 shift
 
 # If we die before the holder gets a "ready", say so: the handshake channel is
-# held open at both ends, so a silent exit would look like a hang. The trap does
-# not survive the exec, which is the point.
-trap 'printf "failed\n" >&5 2>/dev/null' EXIT
+# held open at both ends, so a silent exit would look like a hang. The trap is
+# cleared once readiness is reported; after that the holder supervises the child
+# through its exit status.
+trap 'printf "failed\n" 2>/dev/null >&5' EXIT
 
 [[ -r $run/$VPNWRAP_INTERFACE.conf ]] || die "no configuration in $run"
 [[ -r $run/resolv.conf ]] || die "no resolver in $run"
@@ -103,6 +104,7 @@ sysctl -qw net.ipv6.conf.all.disable_ipv6=1 2>/dev/null || true
 # tap has to exist before wg-quick runs: wg-quick pins the endpoint's route to
 # the *current* default route, which is the stack's gateway.
 printf 'ready\n' >&5 || die "cannot report readiness"
+trap - EXIT
 read -r -t 120 go <&6 || die "the holder never released the sandbox"
 [[ $go == go ]] || die "unexpected message from the holder"
 
