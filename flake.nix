@@ -114,11 +114,15 @@
           };
         in
         {
-          # The command; it depends on the two packages below.
+          # The command. It depends on the provisioner package (for the client)
+          # and the sandbox package, not on the service; if the service is not
+          # enabled, the client fails at runtime.
           default = vpnwrap;
           vpnwrap = vpnwrap;
-          vpn-provisioner = provisioner;
+          # The standalone sandbox.
           sandbox = sandbox;
+          # The service package: the provisioner, its client and the providers.
+          vpn-provisioner = provisioner;
         }
       );
 
@@ -210,43 +214,33 @@
           type = "app";
           program = "${(sandboxTest system).driver}/bin/nixos-test-driver";
         };
+        vpnwrap = {
+          type = "app";
+          program = "${self.packages.${system}.vpnwrap}/bin/vpnwrap";
+        };
+        sandbox = {
+          type = "app";
+          program = "${self.packages.${system}.sandbox}/bin/vpnwrap-sandbox";
+        };
       });
 
-      nixosModules = {
-        # The composition. It imports the two modules below and turns both on.
-        default =
-          { pkgs, lib, ... }:
-          {
-            imports = [ ./vpnwrap/module.nix ];
-            services.vpnwrap.package = lib.mkDefault self.packages.${pkgs.stdenv.hostPlatform.system}.vpnwrap;
-            services.vpnwrap.provisioner.package =
-              lib.mkDefault
-                self.packages.${pkgs.stdenv.hostPlatform.system}.vpn-provisioner;
-            services.vpnwrap.sandbox.package =
-              lib.mkDefault
-                self.packages.${pkgs.stdenv.hostPlatform.system}.sandbox;
-          };
-
-        # The provisioner on its own: the provider services.
-        vpn-provisioner =
-          { pkgs, lib, ... }:
-          {
-            imports = [ ./vpn-provisioner/module.nix ];
-            services.vpnwrap.provisioner.package =
-              lib.mkDefault
-                self.packages.${pkgs.stdenv.hostPlatform.system}.vpn-provisioner;
-          };
-
-        # The sandbox on its own: the command that takes a configuration.
-        sandbox =
-          { pkgs, lib, ... }:
-          {
-            imports = [ ./sandbox/module.nix ];
-            services.vpnwrap.sandbox.package =
-              lib.mkDefault
-                self.packages.${pkgs.stdenv.hostPlatform.system}.sandbox;
-          };
-      };
+      # The only service is the provisioner. The sandbox and the command are
+      # packages: `nix profile install .#sandbox` / `.#vpnwrap`.
+      nixosModules =
+        let
+          provisionerModule =
+            { pkgs, lib, ... }:
+            {
+              imports = [ ./vpn-provisioner/module.nix ];
+              services.vpnwrap.provisioner.package =
+                lib.mkDefault
+                  self.packages.${pkgs.stdenv.hostPlatform.system}.vpn-provisioner;
+            };
+        in
+        {
+          default = provisionerModule;
+          vpn-provisioner = provisionerModule;
+        };
 
       devShells = forAllSystems (
         system:

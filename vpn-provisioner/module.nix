@@ -5,9 +5,10 @@
 # a directory listing and a provider starts on its first connection.
 #
 # This module is self-contained: import it, set `services.vpnwrap.provisioner`,
-# and the host serves identities. `vpnwrap/module.nix` imports it as one half of
-# the command; `vpnwrap/tests` does not exist, so the provisioner is tested on
-# its own in `vpn-provisioner/tests/`.
+# and the host serves identities. The package carries the client as well as the
+# provisioner; vpnwrap depends on the same package for the client. The sandbox
+# and the command are packages, not modules; the provisioner is tested on its
+# own in `vpn-provisioner/tests/`.
 #
 # The operator supplies one secret per provider outside the Nix store:
 #
@@ -35,8 +36,8 @@ in
     package = lib.mkOption {
       type = lib.types.package;
       description = ''
-        The vpn-provisioner package: the identity binaries and the provider
-        scripts.
+        The vpn-provisioner package: the provisioner binary, its client and the
+        provider scripts.
       '';
     };
 

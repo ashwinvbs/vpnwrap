@@ -1,9 +1,9 @@
 # vpnwrap --- the sandbox VM test
 #
-# One machine, no provisioner: the sandbox's only input is a wg-quick
-# configuration, and this test hands it one. The tunnel is whatever that
-# configuration names; the assertions are the four invariants, teardown, and the
-# fail-closed path (design.md §6.2, §10).
+# One machine, no provisioner, no module: the sandbox package is installed
+# directly. Its only input is a wg-quick configuration, and this test hands it
+# one. The tunnel is whatever that configuration names; the assertions are the
+# four invariants, teardown, and the fail-closed path (design.md §6.2, §10).
 #
 # The configuration is testvpn's: a real provider's, provisioned by hand and
 # gitignored, because VPNBook hands it over with a private key:
@@ -36,14 +36,8 @@ pkgs.testers.nixosTest {
   nodes.client =
     { ... }:
     {
-      imports = [ ../module.nix ];
-
-      services.vpnwrap.sandbox = {
-        enable = true;
-        package = sandbox;
-      };
-
       environment.systemPackages = [
+        sandbox
         pkgs.curl
         pkgs.iproute2
         pkgs.procps

@@ -20,11 +20,11 @@ sandbox's own user namespace.
 - `vpn-provisioner/module.nix` --- the provider services: the template socket/
   service pair, one instance per provider, the group and the credentials.
   `vpn-provisioner/tests/` holds the hermetic provisioner VM test.
-- `sandbox/module.nix` --- installs the sandbox on its own. `sandbox/tests/`
-  holds the live sandbox VM test, whose only input is a configuration.
-- `vpnwrap/module.nix` --- the composition: it imports both modules and turns
-  them on. The command has no tests of its own; it is the two clients and the
-  wiring between them.
+- `sandbox/tests/` holds the live sandbox VM test, whose only input is a
+  configuration. The sandbox is a package, not a module.
+- `vpnwrap/` is a package, not a module; it has no tests of its own. It depends
+  on the provisioner package (for the client) and the sandbox package, never on
+  the service.
 
 When the design and the code disagree, the design wins until it is amended;
 record the amendment in `design.md` rather than in a comment.
@@ -33,18 +33,19 @@ record the amendment in `design.md` rather than in a comment.
 
 `design.md` §14 has the tree. The short version:
 
-- `vpn-provisioner/` --- the identity side. `crates/vpn-identity/` holds the
-  provisioner and `vpn-identity-client`, which generates the keypair, chooses a
-  provisioner, retries on a definite or transport failure, merges the private
-  key and prints the configuration. `libexec/vpnwrap/providers/*` is one
-  directory per provider.
+- `vpn-provisioner/` --- the identity side. `package.nix` is one package: the
+  provisioner, its client and the providers. `crates/vpn-identity/` holds both
+  binaries; the client generates the keypair, chooses a provisioner, retries on
+  a definite or transport failure, merges the private key and prints the
+  configuration. `libexec/vpnwrap/providers/*` is one directory per provider.
 - `sandbox/` --- the sandbox side. `bin/vpnwrap-sandbox` is the client and
   command: `sandbox_run <configuration> <command...>`, with the configuration
   on fd 3. `namespace` is the user-namespace holder, `sandbox` the child,
   `common.sh` the fragment parser and logging they share, and `rewrite.sh` the
   fragment rewrite the child applies before wg-quick.
-- `vpnwrap/` --- the command. `bin/vpnwrap` parses argv, runs the provisioner's
-  client, then `vpnwrap-sandbox` with the configuration on fd 3.
+- `vpnwrap/` --- the command, a package. `bin/vpnwrap` parses argv, runs the
+  provisioner package's client, then `vpnwrap-sandbox` with the configuration on
+  fd 3.
 
 ## Status
 
@@ -56,9 +57,9 @@ record the amendment in `design.md` rather than in a comment.
 | `sandbox/bin/vpnwrap-sandbox`, `sandbox/libexec/vpnwrap/{common.sh,rewrite.sh,namespace,sandbox}` | done (stage 3) |
 | `vpn-provisioner/crates/vpn-identity/src/bin/client.rs` (identity acquisition) | done (stage 4) |
 | `vpnwrap/bin/vpnwrap` (the composition) | done (stage 4) |
+| `vpn-provisioner/package.nix`, `sandbox/package.nix`, `vpnwrap/package.nix` | done |
 | `vpn-provisioner/module.nix` | done (stage 5) |
-| `sandbox/module.nix`, `vpnwrap/module.nix` | done |
-| `flake.nix` | done (packages, modules, fmt, clippy, shellcheck, PIA and rewrite checks, VM tests) |
+| `flake.nix` | done (packages, apps, the provisioner module, fmt, clippy, shellcheck, PIA and rewrite checks, VM tests) |
 | Tests | the PIA stub-API and sandbox rewrite checks are hermetic; `vpn-provisioner/tests/` and `sandbox/tests/` hold the VM tests, and the sandbox test is the live app |
 
 ## Implementation order
@@ -75,10 +76,10 @@ Follow `design.md` §11, one patch per stage:
 4. Client wiring: the client's acquisition mode and `sandbox_run`, then `vpnwrap`
    sourcing both; end to end in the sandbox VM. No tests for `vpnwrap` itself
    for now.
-5. Modules and flake: `vpn-provisioner/module.nix` (template socket + service,
-   per-provider instantiations, credentials), `sandbox/module.nix`,
-   `vpnwrap/module.nix` importing both; the provisioner VM test in
-   `nix flake check`, the sandbox VM test as an app.
+5. Module and flake: `vpn-provisioner/module.nix` (template socket + service,
+   per-provider instantiations, credentials); the sandbox and the command are
+   packages; the provisioner VM test in `nix flake check`, the sandbox VM test
+   as an app.
 6. Hardening: `PDEATHSIG` and the stale-directory sweep (done); still deferred
    are the privileged helper, a second provider and qemu tap support.
 

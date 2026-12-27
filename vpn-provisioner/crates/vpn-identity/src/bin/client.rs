@@ -211,7 +211,7 @@ fn sockets(arguments: &Arguments) -> Result<Vec<PathBuf>, String> {
             .unwrap_or(false);
         if !is_socket {
             return Err(format!(
-                "no provisioner named {provider} in {}",
+                "no provisioner named {provider} in {}: is the vpnwrap provisioner service running?",
                 arguments.socket_dir.display()
             ));
         }
@@ -220,7 +220,7 @@ fn sockets(arguments: &Arguments) -> Result<Vec<PathBuf>, String> {
 
     let entries = fs::read_dir(&arguments.socket_dir).map_err(|_| {
         format!(
-            "no provisioner directory at {}: is vpnwrap enabled?",
+            "no provisioner sockets at {}: is the vpnwrap provisioner service enabled?",
             arguments.socket_dir.display()
         )
     })?;
@@ -242,7 +242,7 @@ fn sockets(arguments: &Arguments) -> Result<Vec<PathBuf>, String> {
 
     if sockets.is_empty() {
         return Err(format!(
-            "no provisioners in {}: is vpnwrap enabled?",
+            "no provisioners in {}: is the vpnwrap provisioner service enabled?",
             arguments.socket_dir.display()
         ));
     }

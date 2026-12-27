@@ -1,7 +1,10 @@
 # vpn-provisioner/package.nix: the identity side.
 #
-# The provisioner service's binaries, the provider scripts, and the client
-# library vpnwrap sources. Nothing here knows about a namespace.
+# One package: the provisioner service's binary, the provider scripts, and the
+# client. The service and its client are one component; enabling the service
+# installs the package, and vpnwrap depends on the same package for the client.
+# If the service is not enabled, the package is still in vpnwrap's closure and
+# the client fails because no provisioner socket answers.
 
 {
   pkgs,

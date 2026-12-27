@@ -221,7 +221,7 @@ fn a_missing_socket_directory_is_an_error() {
 
     let (code, _, stderr) = client(&dir.join("absent"), &[]);
     assert_ne!(code, 0, "{stderr}");
-    assert!(stderr.contains("no provisioner directory"), "{stderr}");
+    assert!(stderr.contains("no provisioner sockets"), "{stderr}");
 }
 
 #[test]

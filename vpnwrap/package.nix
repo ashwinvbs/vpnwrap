@@ -1,9 +1,10 @@
 # vpnwrap/package.nix: the command.
 #
-# A wrapper around the script, putting the provisioner's client and the sandbox
-# command on PATH. The sandbox command carries its own tools; the CLI itself
-# needs only `setpriv` and the two commands. The packages it depends on are its
-# inputs, so installing this command pulls in the provisioner and the sandbox.
+# A wrapper around the script, putting the provisioner package's client and the
+# sandbox command on PATH. The sandbox command carries its own tools; the CLI
+# itself needs only `setpriv` and the two commands. The provisioner dependency is
+# the package, not the service: the client is in the same package as the
+# provisioner, and if the service is not enabled it fails at runtime.
 
 {
   pkgs,
