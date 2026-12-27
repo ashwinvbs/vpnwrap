@@ -3,7 +3,7 @@
 # One machine, no provisioner, no module: the sandbox package is installed
 # directly. Its only input is a wg-quick configuration, and this test hands it
 # one. The tunnel is whatever that configuration names; the assertions are the
-# four invariants, teardown, and the fail-closed path (design.md §6.2, §10).
+# four invariants, teardown, and the fail-closed path (sandbox/design.md §5, §11).
 #
 # The configuration is testvpn's: a real provider's, provisioned by hand and
 # gitignored, because VPNBook hands it over with a private key:
@@ -44,7 +44,7 @@ pkgs.testers.nixosTest {
       ];
 
       # The sandbox runs unprivileged: a user namespace and a subordinate id
-      # range for the stack's uid are the host prerequisites (design.md §9).
+      # range for the stack's uid are the host prerequisites (sandbox/design.md §10).
       users.users.tester = {
         isNormalUser = true;
         subUidRanges = [

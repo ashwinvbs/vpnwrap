@@ -1,4 +1,4 @@
-# The sandbox VM test (design.md §6.2, §10).
+# The sandbox VM test (sandbox/design.md §5, §11).
 #
 # One machine, no provisioner. The sandbox's only input is a wg-quick
 # configuration: this script reads testvpn's from the host, installs it in the

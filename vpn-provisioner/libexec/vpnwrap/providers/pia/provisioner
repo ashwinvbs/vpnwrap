@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # vpnwrap provider script: Private Internet Access.
 #
-# The provisioner runs this once per request (design.md §5.2):
+# The provisioner runs this once per request (vpn-provisioner/design.md §4.3):
 #
 #   stdin    the caller's WireGuard public key
 #   stdout   a wg-quick fragment: address, MTU, DNS= for the resolver, the
@@ -10,7 +10,7 @@
 #
 # Nothing here may reach the caller except stdout and the exit code. stderr is
 # the journal's business, but its first line is repeated in the error the caller
-# sees, so it never carries a token or an addKey URL (design.md §5.3).
+# sees, so it never carries a token or an addKey URL (vpn-provisioner/design.md §5).
 #
 # Environment: systemd supplies CREDENTIALS_DIRECTORY and STATE_DIRECTORY, and
 # they are the only source of the credential and the token cache. There are no
@@ -218,7 +218,7 @@ fetch_servers() {
 }
 
 # One WireGuard-capable server, chosen at random: the provider picks the
-# server, not the caller (design.md §3).
+# server, not the caller (vpn-provisioner/design.md §11).
 pick_server() {
 	local choice
 	choice=$(head -n 1 -- "$work/servers" |
@@ -325,7 +325,7 @@ case $? in
 esac
 
 # The resolver is the standard wg-quick DNS= key; the sandbox reads it and
-# strips it before wg-quick runs (design.md §5.2).
+# strips it before wg-quick runs (sandbox/design.md §3).
 cat <<EOF
 [Interface]
 Address = $peer_ip/32

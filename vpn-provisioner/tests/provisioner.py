@@ -1,4 +1,4 @@
-# The provisioner VM test: the module's shape (design.md §5.1, §9).
+# The provisioner VM test: the module's shape (vpn-provisioner/design.md §8, §9).
 #
 # systemd owns the socket, so it exists before the service does and the service
 # starts on the first connection. The kernel enforces the group at connect; the

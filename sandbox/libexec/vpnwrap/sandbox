@@ -8,7 +8,7 @@
 # so it is uid 0 in the caller's user namespace, in its own network and mount
 # namespaces, and it holds CAP_NET_ADMIN and CAP_SYS_ADMIN *there and nowhere
 # else*. It configures the namespace, verifies it, drops every capability and
-# becomes the command (design.md §6, reference/cli-lifecycle.md §3).
+# becomes the command (sandbox/design.md §4, §5).
 #
 # File descriptors: 5 is the readiness channel to the holder, 6 is the go
 # signal from it. Both are closed before the command starts.
@@ -37,7 +37,7 @@ trap 'printf "failed\n" 2>/dev/null >&5' EXIT
 [[ -r $run/nsswitch.conf ]] || die "no nsswitch.conf in $run"
 
 # The fwmark the WireGuard device carries, and the only thing that lets a packet
-# out of the tap (design.md §6.2, invariant 2). The kernel's encapsulated
+# out of the tap (sandbox/design.md §5, invariant 2). The kernel's encapsulated
 # packets inherit it from the device's socket; the payload cannot set a mark,
 # because SO_MARK needs CAP_NET_ADMIN and the payload has no capabilities at
 # all. It is also why the rule works for a root caller, which a uid-based rule
@@ -83,7 +83,7 @@ table inet vpnwrap {
 EOF
 }
 
-# The hand-off (design.md §6.2, invariant 1). No uid change: inside the user
+# The hand-off (sandbox/design.md §5, invariant 1). No uid change: inside the user
 # namespace the caller's uid is 0, which is what keeps their files readable.
 # Clearing the bounding set is the load-bearing part: a uid-0 process would
 # otherwise regain capabilities on exec.

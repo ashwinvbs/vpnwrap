@@ -1,8 +1,9 @@
 //! The wire format: one request line, one response, and the exit codes that
 //! carry the outcome to the shell.
 //!
-//! The format is private to this crate (design.md §5.2). Nothing outside it may
-//! parse or produce frames: scripts use the binaries as processes.
+//! The format is private to this crate (vpn-provisioner/design.md §4.1).
+//! Nothing outside it may parse or produce frames: scripts use the binaries as
+//! processes.
 
 use std::fmt;
 use std::io::{self, BufRead, Read, Write};

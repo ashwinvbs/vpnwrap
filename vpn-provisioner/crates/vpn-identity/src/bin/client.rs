@@ -9,8 +9,8 @@
 //! configuration on stdout, and the sandbox writes that into its own `0600`
 //! file.
 //!
-//! The exit code is the whole interface (design.md §5.2): 0 configuration,
-//! 10 definite, 11 unknown, 12 usage, 13 transport.
+//! The exit code is the whole interface (vpn-provisioner/design.md §4.1):
+//! 0 configuration, 10 definite, 11 unknown, 12 usage, 13 transport.
 
 use std::fs;
 use std::io::{BufReader, Write};

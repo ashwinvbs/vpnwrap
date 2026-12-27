@@ -4,7 +4,7 @@
 //! running it outside systemd. One request at a time, which is also the
 //! serialisation the provider needs. The provider logic lives in a script that
 //! this binary runs per request, so nothing provider-specific is compiled here
-//! (design.md §5.2).
+//! (vpn-provisioner/design.md §4.1).
 
 use std::io::{BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
